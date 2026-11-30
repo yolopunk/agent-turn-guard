@@ -1,0 +1,57 @@
+{
+  "description": "Codex Turn Guard: count completed turns and apply configured threshold rules.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "timeout": 15,
+            "statusMessage": "Codex Turn Guard"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "timeout": 15,
+            "statusMessage": "Codex Turn Guard"
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "timeout": 15,
+            "statusMessage": "Codex Turn Guard"
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "timeout": 3,
+            "statusMessage": "Codex Turn Guard"
+          }
+        ]
+      }
+    ]
+  }
+}

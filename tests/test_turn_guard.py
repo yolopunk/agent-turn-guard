@@ -1,0 +1,504 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stderr
+from copy import deepcopy
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import turn_guard as guard
+from app_server import RpcError
+
+
+class FakeRpc:
+    """An in-memory running server; tests never start Codex or a model."""
+
+    def __init__(self, thread, *, notifications=None, mutation_error=None):
+        self.thread = deepcopy(thread)
+        self.notifications = list(notifications or [])
+        self.mutation_error = mutation_error
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def request(self, method, params):
+        self.calls.append((method, deepcopy(params)))
+        if method == "thread/read":
+            if params["threadId"] != self.thread["id"]:
+                raise RpcError(-32602, "Thread not found")
+            return {"thread": deepcopy(self.thread)}
+        if method == "thread/compact/start":
+            if self.mutation_error:
+                raise self.mutation_error
+            return {}
+        raise AssertionError(f"Unexpected mutation: {method}")
+
+    def next_notification(self, timeout=None):
+        if not self.notifications:
+            raise ConnectionError("Test server ended before completion")
+        return self.notifications.pop(0)
+
+    @property
+    def mutations(self):
+        return [method for method, _ in self.calls if method != "thread/read"]
+
+
+class TurnGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="turn-guard-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.folder = Path(self.temporary.name)
+        self.config = {
+            "threshold": 3,
+            "action": "compact",
+            "repeat": True,
+            "codexCommand": ["test-codex"],
+            "dataDir": str(self.folder / "data"),
+        }
+        self.session_id = str(uuid.uuid4())
+        self.transcript = str(self.folder / "rollout.jsonl")
+        self.dispatched = []
+
+    def event(self, turn="turn-1", kind="Stop", **fields):
+        event = {
+            "hook_event_name": kind,
+            "session_id": self.session_id,
+            "thread_id": self.session_id,
+            "transcript_path": self.transcript,
+            "turn_id": turn,
+            "cwd": str(self.folder),
+            "model": "test-model",
+            "stop_hook_active": False,
+        }
+        event.update(fields)
+        return event
+
+    def emit(self, turn="turn-1", kind="Stop", dispatch=None, **fields):
+        return guard.handle_event(
+            self.config, self.event(turn, kind, **fields),
+            self.dispatched.append if dispatch is None else dispatch,
+        )
+
+    def rows(self, table):
+        self.assertIn(table, ("sessions", "turns", "jobs"))
+        with closing(guard.connect(self.config)) as db:
+            return [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+
+    def complete(self, job_id):
+        self.dispatched.append(job_id)
+        with closing(guard.connect(self.config)) as db:
+            guard.update_job(db, job_id, "succeeded")
+
+    def make_job(self, action="compact"):
+        self.config.update(threshold=1, action=action)
+        output = self.emit()
+        return self.rows("jobs")[0], output
+
+    def thread(self, **fields):
+        thread = {
+            "id": self.session_id,
+            "path": self.transcript,
+            "parentThreadId": None,
+            "status": {"type": "idle"},
+            "cwd": str(self.folder),
+            "modelProvider": "test-provider",
+            "model": "test-model",
+        }
+        thread.update(fields)
+        return thread
+
+    def run_job(self, job_id, rpc):
+        factory = Mock(return_value=rpc)
+        with redirect_stderr(io.StringIO()):
+            guard.run_job(self.config, job_id, rpc_factory=factory)
+        return factory
+
+    def summary_message(self, job_id, receipt, summary="目标：继续原任务。\n已验证：窄检查通过。"):
+        return (
+            f"<turn-guard-summary:{job_id}>\n{summary}\n</turn-guard-summary:{job_id}>\n"
+            f"<turn-guard-result:{job_id}>\n{json.dumps(receipt, ensure_ascii=False)}\n"
+            f"</turn-guard-result:{job_id}>"
+        )
+
+    def test_threshold_before_at_after_and_second_cycle(self):
+        for number in range(1, 7):
+            with self.subTest(turn=number):
+                self.emit(f"turn-{number}", dispatch=self.complete)
+                self.assertEqual(self.rows("sessions")[0]["turns"], number)
+                self.assertEqual(len(self.dispatched), number // 3)
+                self.assertEqual(
+                    [job["threshold_turn"] for job in self.rows("jobs")],
+                    [3, 6][:number // 3],
+                )
+
+    def test_repeat_false_triggers_only_once(self):
+        self.config["repeat"] = False
+        for number in range(1, 8):
+            self.emit(f"turn-{number}", dispatch=self.complete)
+        self.assertEqual(self.rows("sessions")[0]["turns"], 7)
+        self.assertEqual(len(self.dispatched), 1)
+        self.assertEqual([job["threshold_turn"] for job in self.rows("jobs")], [3])
+
+    def test_duplicate_stop_counts_once(self):
+        self.config["threshold"] = 1
+        self.emit()
+        self.emit()
+        self.emit(stop_hook_active=True)
+        self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+        self.assertEqual(len(self.rows("turns")), 1)
+        self.assertEqual(len(self.rows("jobs")), 1)
+        self.assertEqual(len(self.dispatched), 1)
+
+    def test_concurrent_duplicate_stops_dispatch_one_job(self):
+        self.config["threshold"] = 1
+        self.rows("sessions")
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            list(executor.map(lambda _: self.emit(), range(18)))
+        self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+        self.assertEqual(len(self.rows("jobs")), 1)
+        self.assertEqual(len(self.dispatched), 1)
+
+    def test_missing_turn_or_session_does_not_increment(self):
+        for fields in ({"turn_id": None}, {"turn_id": ""}, {"session_id": None}):
+            with self.subTest(fields=fields):
+                output = guard.handle_event(
+                    self.config, {**self.event(), **fields}, self.dispatched.append,
+                )
+                self.assertIn("systemMessage", output)
+        self.assertEqual(self.rows("sessions"), [])
+        self.assertEqual(self.rows("turns"), [])
+        self.assertEqual(self.dispatched, [])
+
+    def test_subagent_and_unregistered_events_do_not_count(self):
+        self.emit(agent_id="subagent")
+        self.emit(kind="SubagentStop")
+        self.emit(kind="PreToolUse")
+        self.assertEqual(self.rows("sessions"), [])
+
+    def test_shared_session_with_distinct_transcripts_has_separate_counts(self):
+        self.emit("shared-turn")
+        self.emit("shared-turn", transcript_path=str(self.folder / "fork.jsonl"))
+        self.assertEqual([row["turns"] for row in self.rows("sessions")], [1, 1])
+        self.assertEqual(len(self.rows("turns")), 2)
+
+    def test_handoff_continues_once_then_saves_receipt_without_rpc(self):
+        job, output = self.make_job("handoff")
+        self.assertEqual(output["decision"], "block")
+        self.assertIn(job["id"], output["reason"])
+        self.assertIn("create_thread", output["reason"])
+        self.assertEqual(self.dispatched, [])
+        self.assertNotIn("decision", self.emit())
+        new_thread_id = str(uuid.uuid4())
+        message = self.summary_message(job["id"], {"status": "created", "threadId": new_thread_id})
+        continuation = self.emit(stop_hook_active=True, last_assistant_message=message)
+        self.assertNotIn("decision", continuation)
+        self.assertEqual(self.dispatched, [job["id"]])
+        self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+        self.assertEqual(self.rows("jobs")[0]["state"], "pending")
+        factory = Mock(side_effect=AssertionError("Handoff must not connect to RPC"))
+        guard.run_job(self.config, job["id"], rpc_factory=factory)
+        factory.assert_not_called()
+        completed = self.rows("jobs")[0]
+        self.assertEqual(completed["state"], "handoff_reported")
+        self.assertEqual(completed["new_thread_id"], new_thread_id)
+        handoff = self.folder / "data" / "handoffs" / f"{job['id']}.md"
+        self.assertIn("目标：继续原任务。", handoff.read_text(encoding="utf-8"))
+        self.emit(stop_hook_active=True, last_assistant_message=message)
+        guard.run_job(self.config, job["id"], rpc_factory=factory)
+        factory.assert_not_called()
+        self.assertEqual(self.dispatched, [job["id"]])
+        self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+
+    def test_queued_receipt_remains_a_report_not_verified_success(self):
+        job, _ = self.make_job("handoff")
+        queued_id = str(uuid.uuid4())
+        self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
+            job["id"], {"status": "queued", "clientThreadId": queued_id},
+        ))
+        factory = Mock(side_effect=AssertionError("No RPC for queued handoff"))
+        guard.run_job(self.config, job["id"], rpc_factory=factory)
+        self.assertEqual(self.rows("jobs")[0]["state"], "handoff_reported")
+        self.assertEqual(json.loads(self.rows("jobs")[0]["receipt"])["status"], "queued")
+        self.assertEqual(self.rows("jobs")[0]["new_thread_id"], queued_id)
+        factory.assert_not_called()
+
+    def test_unavailable_creation_saves_checkpoint_without_rpc(self):
+        job, _ = self.make_job("handoff")
+        self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
+            job["id"], {"status": "unavailable", "reason": "当前没有 create_thread 工具"},
+        ))
+        factory = Mock(side_effect=AssertionError("No RPC fallback allowed"))
+        guard.run_job(self.config, job["id"], rpc_factory=factory)
+        factory.assert_not_called()
+        completed = self.rows("jobs")[0]
+        self.assertEqual(completed["state"], "checkpoint_only")
+        self.assertIn("没有 create_thread", completed["error"])
+        self.assertIsNone(completed["new_thread_id"])
+        self.assertTrue((self.folder / "data" / "handoffs" / f"{job['id']}.md").is_file())
+
+    def test_invalid_or_missing_receipt_never_reports_creation(self):
+        for receipt in ({"status": "created", "threadId": "made-up-id"},
+                        {"status": "queued"}, {"status": "unexpected"}, []):
+            with self.subTest(receipt=receipt):
+                result = guard.extract_receipt(self.summary_message("job", receipt), "job")
+                self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(guard.extract_receipt("only a summary", "job")["status"], "unavailable")
+
+    def test_missing_summary_fails_without_repeated_block_or_dispatch(self):
+        job, _ = self.make_job("handoff")
+        output = self.emit(stop_hook_active=True, last_assistant_message="No summary markers")
+        self.assertNotIn("decision", output)
+        self.assertEqual(self.rows("jobs")[0]["state"], "failed")
+        self.assertEqual(self.dispatched, [])
+        self.emit(stop_hook_active=True, last_assistant_message="No summary markers")
+        self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+        self.assertEqual(len(self.rows("jobs")), 1)
+
+    def test_handoff_defers_when_another_stop_hook_already_continued(self):
+        self.config.update(threshold=1, action="handoff")
+        self.assertNotIn("decision", self.emit(stop_hook_active=True))
+        deferred = self.rows("jobs")[0]
+        self.assertEqual(deferred["state"], "queued")
+        self.assertEqual(deferred["threshold_turn"], 1)
+        self.assertEqual(self.emit("turn-2", "UserPromptSubmit"), {})
+        output = self.emit("turn-2")
+        self.assertEqual(output["decision"], "block")
+        self.assertIn(deferred["id"], output["reason"])
+        self.assertEqual(self.rows("jobs")[0]["threshold_turn"], 1)
+        self.assertEqual(self.rows("sessions")[0]["turns"], 2)
+
+    def test_prompt_gate_blocks_during_maintenance_and_releases_after_completion(self):
+        self.assertEqual(self.emit(kind="UserPromptSubmit", prompt="继续"), {})
+        job, _ = self.make_job("handoff")
+        blocked = self.emit("next-turn", "UserPromptSubmit", prompt="下一步")
+        self.assertEqual(blocked["decision"], "block")
+        self.assertIn("尚未提交", blocked["reason"])
+        self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+        self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
+            job["id"], {"status": "unavailable", "reason": "test"},
+        ))
+        guard.run_job(self.config, job["id"], rpc_factory=Mock(side_effect=AssertionError("No RPC")))
+        self.assertEqual(self.emit("next-turn", "UserPromptSubmit", prompt="下一步"), {})
+
+    def test_interrupt_cancels_summary_and_releases_prompt_gate(self):
+        self.make_job("handoff")
+        self.emit(kind="Interrupt")
+        self.assertEqual(self.rows("jobs")[0]["state"], "failed")
+        self.assertEqual(self.emit("next-turn", "UserPromptSubmit"), {})
+
+    def test_post_compact_confirms_only_a_submitted_compact_job(self):
+        job, _ = self.make_job()
+        self.assertEqual(self.emit(kind="PostCompact"), {})
+        self.assertEqual(self.rows("jobs")[0]["state"], "pending")
+        with closing(guard.connect(self.config)) as db:
+            guard.update_job(db, job["id"], "submitted")
+        self.emit(kind="PostCompact")
+        self.assertEqual(self.rows("jobs")[0]["state"], "succeeded")
+        self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+        self.assertEqual(self.emit("next-turn", "UserPromptSubmit"), {})
+
+    def test_expired_maintenance_does_not_hold_prompt_hostage(self):
+        job, _ = self.make_job()
+        with closing(guard.connect(self.config)) as db:
+            db.execute("UPDATE jobs SET state='submitted', updated=? WHERE id=?",
+                       (time.time() - guard.LEASE_SECONDS - 1, job["id"]))
+        self.assertEqual(self.emit("next-turn", "UserPromptSubmit"), {})
+        self.assertEqual(self.rows("jobs")[0]["state"], "unknown")
+        self.assertEqual(self.dispatched, [job["id"]])
+
+    def test_worker_start_failure_marks_job_failed(self):
+        self.config["threshold"] = 1
+        def cannot_dispatch(_job_id):
+            raise OSError("Worker cannot start")
+        output = self.emit(dispatch=cannot_dispatch)
+        self.assertIn("Worker cannot start", output["systemMessage"])
+        self.assertEqual(self.rows("jobs")[0]["state"], "failed")
+        self.assertEqual(self.emit("next-turn", "UserPromptSubmit"), {})
+
+    def test_compact_worker_confirms_matching_completion(self):
+        job, _ = self.make_job()
+        rpc = FakeRpc(self.thread(), notifications=[
+            {"method": "item/completed", "params": {
+                "threadId": "another-thread", "item": {"type": "contextCompaction"},
+            }},
+            {"method": "item/completed", "params": {
+                "threadId": self.session_id, "item": {"type": "contextCompaction"},
+            }},
+        ])
+        self.run_job(job["id"], rpc)
+        self.assertEqual(self.rows("jobs")[0]["state"], "succeeded")
+        self.assertEqual(rpc.mutations, ["thread/compact/start"])
+        self.run_job(job["id"], rpc)
+        self.assertEqual(rpc.mutations, ["thread/compact/start"])
+
+    def test_worker_rejects_transcript_mismatch_before_mutating(self):
+        job, _ = self.make_job()
+        rpc = FakeRpc(self.thread(path=str(self.folder / "different-fork.jsonl")))
+        self.run_job(job["id"], rpc)
+        self.assertEqual(self.rows("jobs")[0]["state"], "failed")
+        self.assertIn("Cannot match", self.rows("jobs")[0]["error"])
+        self.assertEqual(rpc.mutations, [])
+
+    def test_worker_never_compacts_shared_root_for_a_fork(self):
+        self.config["threshold"] = 1
+        fork_transcript = str(self.folder / "fork.jsonl")
+        self.emit(transcript_path=fork_transcript, thread_id=str(uuid.uuid4()))
+        job = self.rows("jobs")[0]
+        rpc = FakeRpc(self.thread())
+        self.run_job(job["id"], rpc)
+        self.assertEqual(self.rows("jobs")[0]["state"], "failed")
+        self.assertEqual(rpc.mutations, [])
+
+    def test_worker_rejects_subagent_or_unloaded_thread_without_resume(self):
+        for status, parent in (("notLoaded", None), ("systemError", None), ("idle", "parent")):
+            with self.subTest(status=status, parent=parent):
+                self.config["dataDir"] = str(self.folder / f"data-{status}-{parent}")
+                job, _ = self.make_job()
+                rpc = FakeRpc(self.thread(status={"type": status}, parentThreadId=parent))
+                self.run_job(job["id"], rpc)
+                self.assertEqual(self.rows("jobs")[0]["state"], "failed")
+                self.assertEqual(rpc.mutations, [])
+
+    def test_worker_requires_transcript_to_identify_thread(self):
+        self.config["threshold"] = 1
+        self.emit(transcript_path=None)
+        job = self.rows("jobs")[0]
+        rpc = FakeRpc(self.thread())
+        self.run_job(job["id"], rpc)
+        self.assertEqual(self.rows("jobs")[0]["state"], "failed")
+        self.assertEqual(rpc.calls, [])
+
+    def test_busy_thread_is_never_compacted_before_idle(self):
+        job, _ = self.make_job()
+        rpc = FakeRpc(self.thread(status={"type": "active"}))
+        original_request = rpc.request
+        reads = 0
+        def request(method, params):
+            nonlocal reads
+            if method == "thread/read":
+                reads += 1
+                if reads == 3:
+                    rpc.thread["status"] = {"type": "idle"}
+            elif method == "thread/compact/start":
+                self.assertGreaterEqual(reads, 3)
+            return original_request(method, params)
+        rpc.request = request
+        rpc.notifications.append({"method": "item/completed", "params": {
+            "threadId": self.session_id, "item": {"type": "contextCompaction"},
+        }})
+        with patch("turn_guard.time.sleep"):
+            self.run_job(job["id"], rpc)
+        self.assertEqual(self.rows("jobs")[0]["state"], "succeeded")
+        self.assertEqual(rpc.mutations, ["thread/compact/start"])
+
+    def test_busy_timeout_does_not_submit_compact(self):
+        job, _ = self.make_job()
+        rpc = FakeRpc(self.thread(status={"type": "active"}))
+        with patch("turn_guard.time.monotonic", side_effect=[0, 121]):
+            self.run_job(job["id"], rpc)
+        self.assertEqual(self.rows("jobs")[0]["state"], "failed")
+        self.assertEqual(rpc.mutations, [])
+
+    def test_rpc_rejection_is_failed_but_transport_loss_is_unknown(self):
+        for error, expected in ((RpcError(-32602, "Rejected"), "failed"),
+                                (TimeoutError("Lost response"), "unknown")):
+            with self.subTest(error=error):
+                self.config["dataDir"] = str(self.folder / expected)
+                job, _ = self.make_job()
+                rpc = FakeRpc(self.thread(), mutation_error=error)
+                self.run_job(job["id"], rpc)
+                self.assertEqual(self.rows("jobs")[0]["state"], expected)
+                self.run_job(job["id"], rpc)
+                self.assertEqual(rpc.mutations, ["thread/compact/start"])
+
+    def test_install_merge_is_idempotent_and_preserves_existing_handlers(self):
+        home = self.folder / "codex home"
+        home.mkdir()
+        original = {
+            "description": "Existing hooks",
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "orca-stop"}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "orca-prompt"}]}],
+                "PreToolUse": [{"matcher": "Bash", "hooks": [
+                    {"type": "command", "command": "rtk hook codex"},
+                ]}],
+            },
+        }
+        hooks_path = home / "hooks.json"
+        hooks_path.write_text(json.dumps(original), encoding="utf-8")
+        config_path = self.folder / "config with spaces.json"
+        with patch("turn_guard.time.time_ns", return_value=123456):
+            guard.install_hooks(config_path, home)
+            first = json.loads(hooks_path.read_text(encoding="utf-8"))
+            guard.install_hooks(config_path, home)
+            second = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertEqual(first, second)
+        self.assertEqual(second["description"], original["description"])
+        self.assertEqual(second["hooks"]["PreToolUse"], original["hooks"]["PreToolUse"])
+        for event in ("Stop", "UserPromptSubmit", "PostCompact", "Interrupt"):
+            handlers = [handler for group in second["hooks"][event] for handler in group["hooks"]]
+            self.assertEqual(sum(guard.is_our_handler(handler) for handler in handlers), 1)
+        self.assertEqual(second["hooks"]["Stop"][0], original["hooks"]["Stop"][0])
+        self.assertEqual(second["hooks"]["UserPromptSubmit"][0], original["hooks"]["UserPromptSubmit"][0])
+        self.assertEqual(len(list(home.glob("hooks.json.turn-guard-*.bak"))), 2)
+        guard.install_hooks(config_path, home, remove=True)
+        self.assertEqual(json.loads(hooks_path.read_text(encoding="utf-8")), original)
+
+    def test_utf8_hook_subprocess_accepts_chinese_even_with_gbk_defaults(self):
+        self.config.update(threshold=1, action="handoff")
+        config_path = self.folder / "config.json"
+        config_path.write_text(json.dumps(self.config, ensure_ascii=False), encoding="utf-8")
+        event = self.event(last_assistant_message="用户希望继续会话。", prompt="请处理中文输入。")
+        environment = {**os.environ, "PYTHONIOENCODING": "gbk", "PYTHONUTF8": "0"}
+        result = subprocess.run(
+            [sys.executable, str(guard.ROOT / "turn_guard.py"), "--config", str(config_path), "hook"],
+            input=json.dumps(event, ensure_ascii=False).encode("utf-8"), capture_output=True,
+            env=environment, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+        output = json.loads(result.stdout.decode("utf-8"))
+        self.assertEqual(output["decision"], "block")
+        self.assertIn("交接摘要", output["reason"])
+        self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+
+    @unittest.skipUnless(os.name == "nt", "Windows hook command")
+    def test_installed_windows_handler_passes_utf8_with_config_path_spaces(self):
+        self.config.update(threshold=1, action="handoff")
+        config_path = self.folder / "config with spaces.json"
+        config_path.write_text(json.dumps(self.config, ensure_ascii=False), encoding="utf-8")
+        event = self.event(last_assistant_message="中文交接摘要。", prompt="继续当前任务。")
+        result = subprocess.run(
+            guard.hook_handler_command(config_path),
+            input=json.dumps(event, ensure_ascii=False).encode("utf-8"),
+            capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+        output = json.loads(result.stdout.decode("utf-8"))
+        self.assertEqual(output["decision"], "block")
+        self.assertIn("交接摘要", output["reason"])
+        self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+
+    def test_invalid_config_is_rejected_before_running_hooks(self):
+        for fields in ({"threshold": 0}, {"threshold": True}, {"action": "unknown"},
+                       {"repeat": "yes"}, {"codexCommand": "codex"}):
+            with self.subTest(fields=fields):
+                path = self.folder / "invalid.json"
+                path.write_text(json.dumps({**self.config, **fields}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    guard.load_config(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

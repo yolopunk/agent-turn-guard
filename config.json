@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "enabled": true,
+  "rules": [
+    {
+      "id": "default",
+      "enabled": true,
+      "threshold": 95,
+      "repeat": true,
+      "action": "handoff"
+    }
+  ],
+  "codexCommand": ["codex"]
+}

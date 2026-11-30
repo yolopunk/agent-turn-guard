@@ -1,0 +1,17 @@
+{
+  "name": "codex-turn-guard",
+  "version": "0.4.0",
+  "description": "Count completed conversation turns and run user-configured threshold actions.",
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Codex Turn Guard",
+    "shortDescription": "Conversation turn rules with an embedded settings panel",
+    "longDescription": "Configure conversation turn thresholds in the embedded MCP App: reminders, summaries, new-chat handoffs, compaction and custom prompts. Includes a native plugin settings extension where supported by the host.",
+    "category": "Productivity",
+    "defaultPrompt": [
+      "使用 $turn-guard 打开插件设置面板"
+    ]
+  }
+}

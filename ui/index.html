@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Turn Guard · 会话规则</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="#main" aria-label="Turn Guard 会话规则"><span class="monogram" aria-hidden="true">TG</span><span>Turn Guard<span class="brand-caption">会话节奏，自在掌握</span></span></a>
+    <span class="local-badge"><span aria-hidden="true"></span>插件设置</span>
+  </header>
+
+  <main id="main" class="main-content">
+    <section class="page-intro" aria-labelledby="page-title">
+      <div><p class="eyebrow">YOUR CONVERSATION, YOUR PACE</p><h1 id="page-title">让会话按你的节奏继续</h1><p class="intro-text">设定轮次，安排下一步。提醒、保存进度，或带着摘要开启新会话。</p></div>
+      <label class="global-toggle"><span><strong id="global-state">正在连接</strong><small>规则总开关</small></span><input id="global-enabled" class="switch-input" type="checkbox" role="switch" disabled><span class="switch-track" aria-hidden="true"></span></label>
+    </section>
+
+    <div id="connection-banner" class="notice notice-info" role="status">正在连接 Turn Guard 插件…</div>
+
+    <section class="stat-strip" aria-label="会话概览">
+      <div><span class="stat-label">已启用规则</span><strong id="stat-rules">—</strong><span class="stat-unit">条</span></div>
+      <div><span class="stat-label">已记录会话</span><strong id="stat-sessions">—</strong><span class="stat-unit">个</span></div>
+      <div><span class="stat-label">累计完成轮次</span><strong id="stat-turns">—</strong><span class="stat-unit">轮</span></div>
+      <p>每个完成的用户请求计为一轮。<br>工具调用与子代理不单独计数。</p>
+    </section>
+
+    <section class="rules-section" aria-labelledby="rules-title">
+      <div class="section-heading"><div><p class="section-kicker">AUTOMATION RULES</p><h2 id="rules-title">我的会话规则</h2></div><button id="add-rule" class="button button-primary" type="button" disabled><span aria-hidden="true">＋</span> 新增规则</button></div>
+      <div class="progress-controls"><label for="progress-session">进度预览会话</label><select id="progress-session" disabled aria-describedby="progress-session-hint"><option value="">完成一轮后显示会话进度</option></select><span id="progress-turns" class="progress-turns" aria-live="polite">—</span><small id="progress-session-hint">按所选的最近记录会话预览规则触发进度。</small></div>
+      <div id="rules-list" class="rules-list"><div class="empty-state"><span class="empty-symbol" aria-hidden="true">↗</span><h3>正在加载规则</h3><p>连接后即可在插件中编辑和保存。</p></div></div>
+      <div class="presets"><span class="presets-label">快速添加</span><button id="preset-notify" type="button" class="preset-button" disabled><span aria-hidden="true">＋</span> 80 轮提醒</button><button id="preset-handoff" type="button" class="preset-button" disabled><span aria-hidden="true">＋</span> 95 轮摘要续接</button></div>
+      <p class="section-note">关闭规则只暂停触发动作，会话轮次仍会继续记录。保存设置不会执行规则。</p>
+    </section>
+
+    <details class="detail-panel" id="activity-panel">
+      <summary><span><strong>运行记录</strong><small>查看最近的会话与规则执行结果</small></span><span class="detail-arrow" aria-hidden="true">⌄</span></summary>
+      <div class="detail-content"><div class="activity-header"><h3>最近会话</h3><button id="reload-state" type="button" class="button button-quiet button-small" disabled>刷新记录</button></div><div id="sessions-list" class="record-list"></div><h3 class="jobs-heading">规则执行</h3><div id="jobs-list" class="record-list"></div></div>
+    </details>
+    <details class="detail-panel advanced-panel">
+      <summary><span><strong>配置位置与高级设置</strong><small>用户配置独立于插件，更新后继续保留</small></span><span class="detail-arrow" aria-hidden="true">⌄</span></summary>
+      <div class="detail-content"><dl class="settings-meta"><div><dt>配置文件</dt><dd id="config-path">—</dd></div><div><dt>数据目录</dt><dd id="data-path">—</dd></div><div><dt>Codex 命令</dt><dd id="codex-command">—</dd></div></dl><p class="section-note">命令、数据目录与控制接口等已有高级配置会随规则一同保留。此面板不会重置历史计数。</p></div>
+    </details>
+    <p class="page-footnote">Turn Guard <span id="version">0.4.0</span><span aria-hidden="true"> · </span>配置保存在本机</p>
+  </main>
+
+  <footer class="save-bar"><div class="save-inner"><div id="save-status" class="save-status" role="status" aria-live="polite"><span class="status-dot" aria-hidden="true"></span><span id="save-status-text">等待插件连接</span></div><div class="save-actions"><button id="discard-changes" class="button button-quiet" type="button" disabled>撤销变更</button><button id="save-config" class="button button-primary" type="button" disabled>保存配置<span aria-hidden="true"> ↗</span></button></div></div></footer>
+
+  <dialog id="rule-dialog" aria-labelledby="rule-dialog-title">
+    <form id="rule-form"><div class="dialog-heading"><div><p class="section-kicker">RULE SETTINGS</p><h2 id="rule-dialog-title">新增规则</h2></div><button class="icon-button" id="close-rule-dialog" type="button" aria-label="关闭规则编辑">×</button></div><p class="dialog-intro">当会话完成指定轮次，自动安排这一步。</p>
+      <div id="rule-form-error" class="notice notice-error" role="alert" hidden></div>
+      <div class="field template-field"><label for="rule-template">从场景预设开始</label><select id="rule-template"><option value="">选择一个可调整的预设…</option><option value="goal-review">目标复核 · 20 轮</option><option value="quality-review">质量检查 · 40 轮</option><option value="break-reminder">休息提醒 · 80 轮</option><option value="progress-checkpoint">保存进度 · 60 轮</option><option value="context-handoff">摘要续接 · 95 轮</option></select><small>预设会填入轮次和动作，可继续编辑，保存前不会生效。</small></div>
+      <div class="form-grid"><div class="field"><label for="rule-id">规则 ID</label><input id="rule-id" name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" maxlength="64" autocomplete="off" placeholder="例如 context-handoff"><small>字母、数字、短横线或下划线，保存后保持不变。</small></div><div class="field"><label for="rule-threshold">触发轮次</label><div class="input-with-suffix"><input id="rule-threshold" name="threshold" type="number" min="1" step="1" required value="95"><span>轮</span></div><small>仅计算完成的用户请求。</small></div><div class="field"><label for="rule-action">执行动作</label><select id="rule-action" name="action"><option value="notify">发送提醒</option><option value="checkpoint">保存进度摘要</option><option value="handoff" selected>新会话摘要续接</option><option value="compact">压缩当前上下文</option><option value="prompt">执行自定义提示</option></select></div><div class="field"><label for="rule-repeat">触发方式</label><select id="rule-repeat" name="repeat"><option value="true">每隔指定轮次重复</option><option value="false">达到指定轮次执行一次</option></select></div></div>
+      <p id="action-description" class="action-description"></p>
+      <div id="message-field" class="field" hidden><label for="rule-message">提醒内容</label><textarea id="rule-message" name="message" rows="3" placeholder="已完成 {turns} 轮"></textarea><small>可用 {turns} 插入本次完成轮数。</small></div>
+      <div id="prompt-field" class="field"><label id="prompt-label" for="rule-prompt">附加要求（可选）</label><textarea id="rule-prompt" name="prompt" rows="4" placeholder="例如：重点保留目标、未完成事项和关键约束。"></textarea><small id="prompt-hint">在默认动作基础上，补充你希望保留的内容。</small></div>
+      <label class="field-toggle"><span><strong>启用这条规则</strong><small>关闭后保留设置，稍后可随时开启。</small></span><input id="rule-enabled" type="checkbox" role="switch" class="switch-input" checked><span class="switch-track" aria-hidden="true"></span></label>
+      <div class="dialog-actions"><button id="cancel-rule" class="button button-quiet" type="button">取消</button><button class="button button-primary" type="submit">应用到配置</button></div>
+    </form>
+  </dialog>
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title"><form method="dialog"><div class="dialog-heading"><h2 id="confirm-title">确认操作</h2></div><p id="confirm-message"></p><div class="dialog-actions"><button class="button button-quiet" value="cancel" autofocus>取消</button><button id="confirm-accept" class="button button-primary" value="accept">确认</button></div></form></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="app.js" defer></script>
+</body>
+</html>

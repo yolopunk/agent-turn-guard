@@ -1,0 +1,4 @@
+interface:
+  display_name: "Turn Guard 轮次规则"
+  short_description: "打开插件内配置面板，编辑轮次规则、提醒、摘要与聊天续接"
+  default_prompt: "使用 $turn-guard 打开插件设置面板。"
