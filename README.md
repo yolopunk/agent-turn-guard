@@ -9,7 +9,7 @@ Turn Guard 按会话统计已完成的 Agent 轮次，并在指定轮次执行�
 | Agent | 接入方式 | 是否内置 |
 | --- | --- | --- |
 | Codex | 安装本地插件，使用 hooks、MCP 设置面板和 `$turn-guard` 技能 | 是 |
-| DeepSeek Harness | 在 Cordis 组合中加载 `adapters/deepseek-harness/turn-guard.ts` | 是，当前支持 `notify` |
+| DeepSeek Harness | 通过 Plugin Market 或 `dsh plugin add` 安装 Cordis bundle | 是，支持 `notify` 和 `handoff` |
 | 其他 Agent | 在轮次完成时把规范 JSON 事件传给 `turn_guard.py event` | 通用 bridge |
 
 当前动作支持范围：
@@ -17,10 +17,10 @@ Turn Guard 按会话统计已完成的 Agent 轮次，并在指定轮次执行�
 | 动作 | Codex | DeepSeek Harness 适配器 | 通用 Agent |
 | --- | --- | --- | --- |
 | `notify` | 支持 | 支持 | 适配器自行显示 `systemMessage` |
-| `checkpoint` | 支持 | 待接入 Harness 的续写入口 | 声明 capability 后由 Agent 处理 |
-| `handoff` | 支持 | 待接入 Harness 的新会话入口 | 声明 capability 后由 Agent 处理 |
-| `prompt` | 支持 | 待接入 Harness 的模型续写入口 | 声明 capability 后由 Agent 处理 |
-| `compact` | 支持 Codex App Server | 待接入 Harness compaction 服务 | 由适配器实现 |
+| `checkpoint` | 支持 | 暂不支持 | 声明 capability 后由 Agent 处理 |
+| `handoff` | 支持 | 支持同 Workspace 新会话、续接提示和旧会话停止 | 声明 capability 后由 Agent 处理 |
+| `prompt` | 支持 | 暂不支持 | 声明 capability 后由 Agent 处理 |
+| `compact` | 支持 Codex App Server | 暂不支持 | 由适配器实现 |
 
 Codex 的 `handoff` 在收到 `create_thread` 返回的 `created` 或 `queued` 回执后返回 `continue: false`，旧会话立即停止继续原目标。新会话创建失败时只保存摘要，旧会话保持原状态。
 
@@ -55,26 +55,39 @@ python .\hooks\run.py model-guard set --threshold 80 --enabled true --prompt "�
 
 ## DeepSeek Harness 快速开始
 
-先把配置放到 Codex 和 DeepSeek Harness 都能访问的位置：
+目录收录后，可直接在 DSH 的 **Plugins → Add plugin** 搜索并安装。尚未从市场搜索到时：
+
+```text
+在 DSH Desktop 打开 Plugins → Add plugin，输入
+github:yolopunk/agent-turn-guard
+然后点击 Install / Enable。
+```
+
+纯 `dsh web` 使用命令行安装，并把 `desktop` 换成实际 profile：
 
 ```powershell
-$env:TURN_GUARD_HOME = "$env:LOCALAPPDATA\TurnGuard"
-python F:\Harness\codex\agent-turn-guard\turn_guard.py init
-python F:\Harness\codex\agent-turn-guard\turn_guard.py rule set default --threshold 95 --action notify --message "已完成 {turns} 轮"
+dsh plugin --profile <profile> add github:yolopunk/agent-turn-guard
 ```
 
-在 DeepSeek Harness 使用的 `cordis.yml` 或 profile overlay 中加入：
-
-```yaml
-- name: "F:/Harness/codex/agent-turn-guard/adapters/deepseek-harness/turn-guard.ts"
-  config:
-    turnGuardRoot: "F:/Harness/codex/agent-turn-guard"
-    python: "python"
-    configPath: "C:/Users/你的用户名/AppData/Local/TurnGuard/config.json"
-    capabilities: ["notify"]
+```text
+~/.dsh/turn-guard/config.json
+~/.dsh/turn-guard/turns.sqlite3
 ```
 
-适配器监听 Harness 的 `session/event`，只把已经提交的 `turn/end` 转发给 Turn Guard。`session.id` 和 Harness 的 `turn` 编号用于稳定去重。接入和限制说明见 [DeepSeek Harness adapter](adapters/deepseek-harness/README.md)。
+让 Agent 修改共享配置，避免查找已安装包路径：
+
+```text
+把 DeepSeek Harness 的 Turn Guard 默认规则设为 95 轮 handoff。
+保留其他规则，运行 status 和 config validate，并确认交接文档目录。
+```
+
+适配器把 DSH 生命周期映射到共享核心：
+
+- `assistant/message` → 一次模型请求，用于 `modelTurnGuard`
+- `tool/result` → 安全续跑边界；达到模型请求阈值后在这里触发交接
+- `turn/end` → 一个已完成的用户轮次；触发普通 `threshold` 规则
+
+`handoff` 会先在同一 Workspace 新建会话，再从旧会话事件中提取确定性摘要，写入项目目录下的 `.turn-guard/handoffs/`，发送续接提示，并停止旧会话当前 turn。详细配置与失败降级见 [DeepSeek Harness adapter](adapters/deepseek-harness/README.md)。
 
 ## 其他 Agent 快速开始
 
@@ -149,18 +162,20 @@ Agent 应把 `systemMessage` 显示在自己的 UI 或事件流中。返回 `dec
 ### DeepSeek Harness 一键配置
 
 ```text
-请把 F:\Harness\codex\agent-turn-guard 接入本机 DeepSeek Harness。
+请在 DeepSeek Harness 中配置 agent-turn-guard。
 
-1. 找到当前 Harness profile 使用的 cordis.yml 或 overlay。
-2. 加入 adapters/deepseek-harness/turn-guard.ts，使用绝对路径：
-   turnGuardRoot = F:/Harness/codex/agent-turn-guard
-   configPath = <共享 Turn Guard 配置文件的绝对路径>
-   capabilities = ["notify"]
-3. 初始化共享配置，并把默认规则改成每 95 轮 notify。
-4. 保留其他 Cordis 插件和已有规则。
-5. 检查修改后的 YAML、运行配置校验，并报告实际配置路径。
+1. 检查 agent-turn-guard 是否已安装并启用；未安装时运行
+   dsh plugin --profile <实际profile> add github:yolopunk/agent-turn-guard
+2. 检查 ~/.dsh/turn-guard/config.json，保留无关规则和现有统计。
+3. 配置两条规则：
+   - 80 轮：notify，显示“已完成 {turns} 轮”
+   - 95 轮：handoff，生成交接文档并在同一 Workspace 新建会话
+4. 需要限制单个长任务时，开启 modelTurnGuard，阈值设为 80。
+5. 验证：同一 session + turn 事件重复发送只计数一次；handoff 顺序为
+   create → prompt → stop old session。
+6. 运行 status/config validate，报告实际配置路径与技术栈版本。
 
-当前适配器只启用 notify。不要声称 checkpoint、handoff、prompt 或 compact 已经可用。
+当前适配器支持 notify 和 handoff。不要声称 checkpoint、prompt 或 compact 已经可用。
 ```
 
 ### 其他 Agent 一键配置

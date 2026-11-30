@@ -444,7 +444,19 @@ def start_queued_job(db, key, turn_id, provider="codex"):
                 job["id"], job["threshold_turn"], rule, trigger_label="模型请求")
         else:
             reason = prompt(job["id"], job["threshold_turn"], rule)
-        return {"decision": "block", "reason": reason}, None
+        output = {"decision": "block", "reason": reason}
+        # Portable hosts need the structured job identity so they can perform
+        # the requested action through their native lifecycle APIs and then
+        # report the real receipt back through the normal turn_completed path.
+        # Codex keeps its existing hook-only shape for compatibility.
+        if provider != "codex":
+            output["turnGuard"] = {
+                "jobId": job["id"],
+                "ruleId": job["rule_id"],
+                "action": action,
+                "threshold": job["threshold_turn"],
+            }
+        return output, None
     if state == "awaiting_prompt":
         return {"decision": "block", "reason": prompt_instruction(job["id"], rule)}, None
     return warning(f"第 {job['threshold_turn']} 轮触发规则 {job['rule_id']}，正在等待空闲并压缩上下文。"), job["id"]
@@ -626,7 +638,7 @@ def save_handoff(config, job, summary, session=None):
     path = folder / f"{job['id']}.md"
     source = session["session_id"] if session is not None else job["session_key"]
     receipt = job["receipt"] or "{}"
-    path.write_text(f"# Codex 会话交接\n\n完成轮次：{job['threshold_turn']}\n"
+    path.write_text(f"# Agent 会话交接\n\n完成轮次：{job['threshold_turn']}\n"
                     f"\n来源会话：{source}\n\n{summary}\n"
                     f"\n## 新聊天工具回执（模型报告）\n\n```json\n{receipt}\n```\n", encoding="utf-8")
     return path
@@ -650,7 +662,8 @@ def run_job(config, job_id, rpc_factory=CodexRpc):
                 update_job(db, job_id, "succeeded")
             elif receipt["status"] in ("created", "queued"):
                 # This is the assistant's tool receipt, not independent RPC verification.
-                new_id = receipt.get("threadId") or receipt.get("clientThreadId")
+                new_id = (receipt.get("threadId") or receipt.get("clientThreadId")
+                          or receipt.get("sessionId") or receipt.get("clientSessionId"))
                 update_job(db, job_id, "handoff_reported", new_thread_id=new_id)
             else:
                 update_job(db, job_id, "checkpoint_only", error=receipt.get("reason", "Tool unavailable"))

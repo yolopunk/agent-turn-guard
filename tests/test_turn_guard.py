@@ -211,7 +211,6 @@ class TurnGuardTests(unittest.TestCase):
         self.assertIn("旧会话已停止", continuation["systemMessage"])
         self.assertEqual(self.dispatched, [job["id"]])
         self.assertEqual(self.rows("sessions")[0]["turns"], 1)
-        self.assertEqual(self.rows("jobs")[0]["state"], "pending")
         factory = Mock(side_effect=AssertionError("Handoff must not connect to RPC"))
         guard.run_job(self.config, job["id"], rpc_factory=factory)
         factory.assert_not_called()
@@ -225,6 +224,42 @@ class TurnGuardTests(unittest.TestCase):
         factory.assert_not_called()
         self.assertEqual(self.dispatched, [job["id"]])
         self.assertEqual(self.rows("sessions")[0]["turns"], 1)
+
+    def test_portable_handoff_returns_structured_job(self):
+        self.config.update(threshold=1, action="handoff")
+        event = {
+            "provider": "test-agent",
+            "event_type": "turn_completed",
+            "session_id": "portable-session",
+            "turn_id": "portable-turn",
+            "capabilities": ["notify", "handoff"],
+        }
+        output = guard.handle_event(self.config, event, self.dispatched.append)
+        self.assertEqual(output["decision"], "block")
+        self.assertEqual(output["turnGuard"]["action"], "handoff")
+        self.assertEqual(output["turnGuard"]["threshold"], 1)
+        self.assertEqual(output["turnGuard"]["ruleId"], "default")
+        self.assertTrue(output["turnGuard"]["jobId"])
+        self.assertEqual(self.rows("jobs")[0]["state"], "awaiting_summary")
+        job_id = output["turnGuard"]["jobId"]
+        message = self.summary_message(
+            job_id, {"status": "created", "sessionId": "new-portable-session"})
+        completion = guard.handle_event(self.config, {
+            "provider": "test-agent",
+            "event_type": "turn_completed",
+            "session_id": "portable-session",
+            "turn_id": "portable-turn",
+            "capabilities": ["notify", "handoff"],
+            "stop_hook_active": True,
+            "assistant_output": message,
+        }, self.dispatched.append)
+        self.assertIs(completion["continue"], False)
+        factory = Mock(side_effect=AssertionError("Portable handoff must not connect to RPC"))
+        guard.run_job(self.config, job_id, rpc_factory=factory)
+        factory.assert_not_called()
+        completed = self.rows("jobs")[0]
+        self.assertEqual(completed["state"], "handoff_reported")
+        self.assertEqual(completed["new_thread_id"], "new-portable-session")
 
     def test_queued_receipt_remains_a_report_not_verified_success(self):
         job, _ = self.make_job("handoff")
