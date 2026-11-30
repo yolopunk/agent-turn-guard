@@ -93,6 +93,9 @@ class McpPackagingTests(unittest.TestCase):
             "rules": [{"id": "notice", "threshold": 80, "action": "notify",
                        "repeat": False, "message": "中文提醒：{turns} 轮"}],
             "dataDir": "./state",
+            "modelTurnGuard": {
+                "enabled": True, "threshold": 75, "prompt": "保留模型请求保护。",
+            },
             "codexCommand": ["test-codex", "--profile", "kept"],
             "socketPath": "preserved-control.sock",
         })
@@ -147,6 +150,19 @@ class McpPackagingTests(unittest.TestCase):
         self.assertEqual(entry["env"].get("PYTHONDONTWRITEBYTECODE"), "1")
         self.assertGreater(entry["startup_timeout_sec"], 0)
 
+    def test_bundled_hooks_monitor_model_requests_and_expand_plugin_root(self):
+        manifest = json.loads((ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        hooks_path = (ROOT / manifest["hooks"]).resolve()
+        config = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(config["hooks"]), {
+            "Stop", "UserPromptSubmit", "PostCompact", "Interrupt",
+            "PostModelRequest", "PostToolUse",
+        })
+        for groups in config["hooks"].values():
+            handler = groups[0]["hooks"][0]
+            self.assertIn("${PLUGIN_ROOT}", handler["command"])
+            self.assertIn("${PLUGIN_ROOT}", handler["commandWindows"])
+
     def test_stdio_handshake_tools_and_native_settings_contract(self):
         server, initialized = self.start_server()
         self.assertEqual(initialized["protocolVersion"], "2025-11-25")
@@ -196,6 +212,9 @@ class McpPackagingTests(unittest.TestCase):
         self.assertIn("<script", html.lower())
         self.assertIn("ui/initialize", html)
         self.assertIn("tools/call", html)
+        self.assertIn("累计模型请求", html)
+        self.assertIn("model-guard-summary", html)
+        self.assertIn("modelRequests", html)
         self.assertNotRegex(html, r"(?i)<script[^>]+src\s*=")
         self.assertNotRegex(html, r"(?i)<link[^>]+href\s*=")
         self.assertNotIn("http://localhost", html)
@@ -222,6 +241,7 @@ class McpPackagingTests(unittest.TestCase):
         self.assertTrue(data["revision"])
         self.assertEqual(data["config"]["codexCommand"], ["test-codex", "--profile", "kept"])
         self.assertEqual(data["config"]["socketPath"], "preserved-control.sock")
+        self.assertEqual(data["config"]["modelTurnGuard"]["threshold"], 75)
 
     def test_native_setting_update_preserves_advanced_fields_and_count_database(self):
         config = load_config(self.config_path)
@@ -243,6 +263,8 @@ class McpPackagingTests(unittest.TestCase):
         self.assertEqual(saved["dataDir"], "./state")
         self.assertEqual(saved["codexCommand"], ["test-codex", "--profile", "kept"])
         self.assertEqual(saved["socketPath"], "preserved-control.sock")
+        self.assertEqual(saved["modelTurnGuard"]["threshold"], 75)
+        self.assertTrue(saved["modelTurnGuard"]["enabled"])
         self.assertEqual(saved["rules"][0]["threshold"], 80)
         with closing(sqlite3.connect(database)) as db:
             self.assertEqual(list(db.iterdump()), original)

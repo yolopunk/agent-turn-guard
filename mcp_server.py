@@ -17,7 +17,7 @@ from settings import DEFAULT_CONFIG, default_config_path, normalize_config, writ
 from turn_guard import status
 
 
-VERSION = "0.4.0"
+VERSION = "0.5.5"
 RESOURCE_URI = "ui://turn-guard/settings.html"
 RESOURCE_MIME_TYPE = "text/html;profile=mcp-app"
 MAX_MESSAGE_BYTES = 256 * 1024
@@ -36,12 +36,22 @@ RULE_SCHEMA = {
     },
     "required": ["id", "threshold", "action"],
 }
+MODEL_TURN_GUARD_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "enabled": {"type": "boolean"},
+        "threshold": {"type": "integer", "minimum": 1},
+        "prompt": {"type": "string"},
+    },
+    "required": ["enabled", "threshold"],
+}
 CONFIG_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
         "version": {"type": "integer", "const": 2},
         "enabled": {"type": "boolean"},
         "rules": {"type": "array", "items": RULE_SCHEMA},
+        "modelTurnGuard": MODEL_TURN_GUARD_SCHEMA,
         "codexCommand": {"type": "array", "minItems": 1,
                          "items": {"type": "string", "minLength": 1}},
         "dataDir": {"type": "string", "minLength": 1},

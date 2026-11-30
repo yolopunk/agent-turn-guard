@@ -1,16 +1,228 @@
-# Codex Turn Guard 插件
+# Turn Guard
 
-按会话统计完成轮次，由用户配置阈值和动作。包含标准 Codex 插件 manifest、生命周期 hooks 和 `$turn-guard` 配置技能。需要 Python 3.10+；Windows 的 `python`、macOS/Linux 的 `python3` 需在 PATH。只使用 Python 标准库。
+Turn Guard 按会话统计已完成的 Agent 轮次，并在指定轮次执行提醒、保存进度、续接会话或自定义提示。同一套规则和 SQLite 状态可以供 Codex、DeepSeek Harness 和其他支持生命周期事件的 Agent 使用。
 
-## 用户怎么配置
+运行环境需要 Python 3.10+，仅使用标准库。
 
-安装后在新聊天中说：
+## 先选接入方式
 
-> 使用 $turn-guard：80 轮提醒一次，95 轮新开聊天继续；把原来的 95 轮规则改为 100 轮。
+| Agent | 接入方式 | 是否内置 |
+| --- | --- | --- |
+| Codex | 安装本地插件，使用 hooks、MCP 设置面板和 `$turn-guard` 技能 | 是 |
+| DeepSeek Harness | 在 Cordis 组合中加载 `adapters/deepseek-harness/turn-guard.ts` | 是，当前支持 `notify` |
+| 其他 Agent | 在轮次完成时把规范 JSON 事件传给 `turn_guard.py event` | 通用 bridge |
 
-技能会读取现有规则，用 CLI 合并修改、校验并保存。也可以直接编辑 `$CODEX_HOME/turn-guard/config.json`，默认 Windows 路径是 `%USERPROFILE%\.codex\turn-guard\config.json`。环境变量 `TURN_GUARD_CONFIG` 可指定其他文件。
+当前动作支持范围：
 
-支持多规则，例如：
+| 动作 | Codex | DeepSeek Harness 适配器 | 通用 Agent |
+| --- | --- | --- | --- |
+| `notify` | 支持 | 支持 | 适配器自行显示 `systemMessage` |
+| `checkpoint` | 支持 | 待接入 Harness 的续写入口 | 声明 capability 后由 Agent 处理 |
+| `handoff` | 支持 | 待接入 Harness 的新会话入口 | 声明 capability 后由 Agent 处理 |
+| `prompt` | 支持 | 待接入 Harness 的模型续写入口 | 声明 capability 后由 Agent 处理 |
+| `compact` | 支持 Codex App Server | 待接入 Harness compaction 服务 | 由适配器实现 |
+
+Codex 的 `handoff` 在收到 `create_thread` 返回的 `created` 或 `queued` 回执后返回 `continue: false`，旧会话立即停止继续原目标。新会话创建失败时只保存摘要，旧会话保持原状态。
+
+## Codex 快速开始
+
+在插件目录执行：
+
+```powershell
+codex plugin marketplace add F:\Harness\codex --json
+codex plugin add codex-turn-guard@turn-guard-local --json
+```
+
+安装后打开 Codex 的 **Settings → Hooks** 或运行 `/hooks`，审阅并信任 Turn Guard 的六条 hooks。然后新开聊天，直接说：
+
+```text
+使用 $turn-guard 打开插件设置面板
+```
+
+也可以直接让 Agent 修改规则：
+
+```text
+使用 $turn-guard 把默认规则改成每 95 轮提醒一次，提醒内容是“已完成 {turns} 轮”。
+```
+
+长任务可以额外开启模型请求保护。它按 Codex 的模型采样次数计数，在第 80 次后触发摘要和新会话交接：
+
+```powershell
+python .\hooks\run.py model-guard set --threshold 80 --enabled true --prompt "优先保留未完成阶段、CL 号、验证证据和下一步。"
+```
+
+插件面板支持增删规则、调整阈值、启停规则和查看运行状态。修改插件文件或安装缓存后，完整退出并重启 Codex Desktop，新的 MCP 配置才会重新加载。
+
+## DeepSeek Harness 快速开始
+
+先把配置放到 Codex 和 DeepSeek Harness 都能访问的位置：
+
+```powershell
+$env:TURN_GUARD_HOME = "$env:LOCALAPPDATA\TurnGuard"
+python F:\Harness\codex\codex-turn-guard\turn_guard.py init
+python F:\Harness\codex\codex-turn-guard\turn_guard.py rule set default --threshold 95 --action notify --message "已完成 {turns} 轮"
+```
+
+在 DeepSeek Harness 使用的 `cordis.yml` 或 profile overlay 中加入：
+
+```yaml
+- name: "F:/Harness/codex/codex-turn-guard/adapters/deepseek-harness/turn-guard.ts"
+  config:
+    turnGuardRoot: "F:/Harness/codex/codex-turn-guard"
+    python: "python"
+    configPath: "C:/Users/你的用户名/AppData/Local/TurnGuard/config.json"
+    capabilities: ["notify"]
+```
+
+适配器监听 Harness 的 `session/event`，只把已经提交的 `turn/end` 转发给 Turn Guard。`session.id` 和 Harness 的 `turn` 编号用于稳定去重。接入和限制说明见 [DeepSeek Harness adapter](adapters/deepseek-harness/README.md)。
+
+## 其他 Agent 快速开始
+
+先选择一个共享数据目录并初始化：
+
+```powershell
+$env:TURN_GUARD_HOME = "$env:LOCALAPPDATA\TurnGuard"
+python F:\Harness\codex\codex-turn-guard\turn_guard.py init
+```
+
+Agent 每完成一个用户请求，就调用一次 bridge：
+
+```powershell
+$event = @{
+  provider = "my-agent"
+  event_type = "turn_completed"
+  session_id = "stable-session-id"
+  turn_id = "stable-turn-id"
+  capabilities = @("notify")
+  cwd = (Get-Location).Path
+} | ConvertTo-Json -Compress
+
+$event | python F:\Harness\codex\codex-turn-guard\turn_guard.py event
+```
+
+bridge 返回 JSON：
+
+```json
+{
+  "systemMessage": "[Turn Guard] 已完成 80 轮"
+}
+```
+
+Agent 应把 `systemMessage` 显示在自己的 UI 或事件流中。返回 `decision: "block"` 时，由适配器决定如何继续模型、注入提示或阻止输入。
+
+事件字段：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `provider` | 是 | Agent 标识，例如 `deepseek-harness`、`my-agent` |
+| `event_type` | 是 | `turn_completed`、`prompt_submitted`、`interrupted` 或 `compaction_completed` |
+| `session_id` | 是 | 稳定且唯一的会话 ID |
+| `turn_id` | 完成事件必填 | 稳定且唯一的轮次 ID，用于幂等去重 |
+| `capabilities` | 建议 | Agent 实际支持的动作，默认按 `["notify"]` 处理 |
+| `cwd` | 可选 | 当前工作目录 |
+| `model` | 可选 | 当前模型 |
+| `assistant_output` | 可选 | 续写或摘要完成时需要解析的最后一条回复 |
+| `is_subagent` | 可选 | 子 Agent 事件应设为 `true` |
+
+## 让 Agent 快速配置
+
+下面的提示词可以直接交给 Agent。配置前应先让它检查现状、保留已有规则，并在结束时展示验证结果。
+
+### Codex 一键配置
+
+```text
+请在本机配置 Turn Guard Codex 插件。
+
+1. 检查 codex-turn-guard@turn-guard-local 是否已安装并启用。
+2. 未安装时，从 F:\Harness\codex 的本地 marketplace 安装。
+3. 打开并检查现有 Turn Guard 配置，保留所有不相关规则。
+4. 将规则配置为：
+   - 80 轮：提醒“已完成 {turns} 轮，请整理当前进度。”
+   - 95 轮：生成摘要并尝试新建会话续接。
+5. 开启 modelTurnGuard，阈值为 80，动作固定为摘要并新建会话。
+6. 运行 config show、config validate 和 status。
+7. 告诉我需要信任哪些 hooks，以及最终配置文件路径。
+
+不要重置轮次统计。修改失败时保持原配置。
+```
+
+### DeepSeek Harness 一键配置
+
+```text
+请把 F:\Harness\codex\codex-turn-guard 接入本机 DeepSeek Harness。
+
+1. 找到当前 Harness profile 使用的 cordis.yml 或 overlay。
+2. 加入 adapters/deepseek-harness/turn-guard.ts，使用绝对路径：
+   turnGuardRoot = F:/Harness/codex/codex-turn-guard
+   configPath = <共享 Turn Guard 配置文件的绝对路径>
+   capabilities = ["notify"]
+3. 初始化共享配置，并把默认规则改成每 95 轮 notify。
+4. 保留其他 Cordis 插件和已有规则。
+5. 检查修改后的 YAML、运行配置校验，并报告实际配置路径。
+
+当前适配器只启用 notify。不要声称 checkpoint、handoff、prompt 或 compact 已经可用。
+```
+
+### 其他 Agent 一键配置
+
+```text
+请把 Turn Guard 接到当前 Agent 的生命周期。
+
+1. 在“一个用户请求完成”事件中调用：
+   <python> <codex-turn-guard>/turn_guard.py --config <config.json> event
+2. 通过 stdin 发送：
+   provider、event_type=turn_completed、session_id、turn_id、capabilities、cwd。
+3. session_id 和 turn_id 必须稳定，同一轮不能重复计数。
+4. 把返回 JSON 中的 systemMessage 显示给用户。
+5. 当前只声明 Agent 已实现的能力，默认使用 capabilities=["notify"]。
+6. 添加一个集成测试，证明同一 session_id + turn_id 调用两次只计一轮。
+```
+
+## 模型轮次和用户轮次
+
+Turn Guard 统计的是一个用户请求完成后产生的 Stop 边界。一个持续目标或长任务可能在这个边界内连续执行几十次模型调用、工具调用和内部续跑，但仍然只算一个用户轮次。
+
+模型服务提示的“当前会话模型已回复 100 轮”统计的是模型采样次数。它与普通规则的 95 轮不是同一个指标。`modelTurnGuard` 通过 `PostModelRequest` 单独记录模型请求，并在阈值后的第一个 `PostToolUse` 或 `Stop` 启动 handoff。
+
+`status` 中的 `modelRequests` 是该会话已观察到的模型请求次数。`modelTurnGuard.threshold` 应低于服务端限制，默认建议设为 80。
+
+## 规则怎么配
+
+查看现有配置：
+
+```powershell
+python .\hooks\run.py config show
+python .\hooks\run.py status
+```
+
+常用修改：
+
+```powershell
+# 每 80 轮提醒
+python .\hooks\run.py rule set remind-80 --threshold 80 --repeat true --action notify --message "已完成 {turns} 轮"
+
+# 第 20 轮执行一次自定义检查
+python .\hooks\run.py rule set review-20 --threshold 20 --repeat false --action prompt --prompt "检查当前任务遗漏并简要报告，不修改业务文件。"
+
+# 修改默认规则的阈值
+python .\hooks\run.py rule set default --threshold 100
+
+# 暂停或恢复规则
+python .\hooks\run.py rule disable remind-80
+python .\hooks\run.py rule enable remind-80
+
+# 删除规则
+python .\hooks\run.py rule remove review-20
+
+# 第 80 次模型请求后自动摘要并开新会话
+python .\hooks\run.py model-guard set --threshold 80 --enabled true
+
+# 暂停或恢复模型请求保护
+python .\hooks\run.py model-guard disable
+python .\hooks\run.py model-guard enable
+```
+
+完整配置示例：
 
 ```json
 {
@@ -21,9 +233,9 @@
       "id": "remind-80",
       "enabled": true,
       "threshold": 80,
-      "repeat": false,
+      "repeat": true,
       "action": "notify",
-      "message": "已完成 {turns} 轮，准备整理进度。"
+      "message": "已完成 {turns} 轮，请整理当前进度。"
     },
     {
       "id": "default",
@@ -33,112 +245,108 @@
       "action": "handoff"
     }
   ],
+  "modelTurnGuard": {
+    "enabled": true,
+    "threshold": 80,
+    "prompt": "优先保留未完成阶段、CL 号、验证证据和下一步。"
+  },
   "codexCommand": ["codex"]
 }
 ```
 
-默认只有 `default` 规则：每 95 轮摘要续接。配置是用户文件，插件更新不会覆盖它；包内 `config.json` 仅是示例。
+`repeat: true` 会在 N、2N、3N……触发。`repeat: false` 只在第 N 轮触发一次。规则 ID 用于保持历史去重和触发状态，修改阈值时应保留原 ID。
 
-| 动作 | 行为 | 可配置内容 |
-| --- | --- | --- |
-| `notify` | 在 Codex UI / 事件流显示提醒，不续写 | `message`，支持 `{turns}` |
-| `checkpoint` | 生成摘要并保存 Markdown | 可选 `prompt` 补充摘要要求 |
-| `handoff` | 生成摘要，让当前 Codex 使用新建聊天工具续接 | 可选 `prompt` 补充交接要求 |
-| `compact` | 经已有 App Server 压缩当前会话 | 全局 `codexCommand`、可选 `socketPath` |
-| `prompt` | 让模型按配置的提示继续同一轮一次 | 必填 `prompt` |
+## 配置位置
 
-自定义提示受当前会话指令和权限约束，不提供任意 shell 命令执行接口。
+Codex 默认使用：
 
-## 安装插件
-
-本目录的父目录含 `.agents/plugins/marketplace.json`，形成可手动安装的本地 marketplace。在本机示例：
-
-```powershell
-codex plugin marketplace add F:\Harness\codex --json
-codex plugin add codex-turn-guard@turn-guard-local --json
+```text
+%USERPROFILE%\.codex\turn-guard\config.json
 ```
 
-其他用户替换为其 checkout 路径。也可把 marketplace 与插件目录一起放入 Git 仓库，通过 `codex plugin marketplace add <仓库地址>` 分发；这不是公开 Plugins Directory 发布。
-
-Codex 会复制插件到 cache。安装后在 Settings → Hooks 或 `/hooks` 审阅并信任插件的四条钩子。插件自身不自动写信任记录。新技能一般在新聊天中发现；安装接口成功不代表已运行的桌面聊天热重载完成。
-
-禁用、卸载可通过 Codex 插件管理；CLI 卸载为：
+跨 Agent 共享时设置：
 
 ```powershell
-codex plugin remove codex-turn-guard@turn-guard-local
+$env:TURN_GUARD_HOME = "$env:LOCALAPPDATA\TurnGuard"
 ```
 
-配置、统计、摘要保留在用户数据目录。升级时安装新版本、重新审阅变更；修改源目录不会实时改变已经安装的 cache。
+此时默认配置文件为：
 
-## CLI 配置和查询
+```text
+%LOCALAPPDATA%\TurnGuard\config.json
+```
 
-以下命令在插件源目录执行；在已安装技能中会自动定位对应 cache。macOS/Linux 将 `python` 换为 `python3`。
+也可以显式指定：
 
 ```powershell
-python .\hooks\run.py init
-python .\hooks\run.py config show
-python .\hooks\run.py rule set default --threshold 100
-python .\hooks\run.py rule set remind-80 --threshold 80 --repeat false --action notify --message "已完成 {turns} 轮"
-python .\hooks\run.py rule set review-20 --threshold 20 --action prompt --prompt "检查任务遗漏并简要报告，不修改文件。"
-python .\hooks\run.py rule disable default
-python .\hooks\run.py rule enable default
-python .\hooks\run.py rule remove remind-80
-python .\hooks\run.py config disable
-python .\hooks\run.py config enable
+$env:TURN_GUARD_CONFIG = "D:\Shared\TurnGuard\config.json"
+```
+
+`config.json`、`turns.sqlite3`、摘要和日志都保存在这个数据目录中。升级插件不会覆盖用户配置和计数。
+
+## 验证
+
+检查配置：
+
+```powershell
 python .\hooks\run.py config validate
-python .\hooks\run.py config import .\my-rules.json
+python .\hooks\run.py config show
 python .\hooks\run.py status
 ```
 
-所有修改先校验，备份原文件，再原子替换。`rule set` 保留同 ID 的未修改字段。配置全局共享，暂不包含项目覆盖层或图形设置面板。
-
-## 触发语义
-
-- 一个用户请求完成回复算一轮；工具调用、子代理和维护续写不另算。同一 `turn_id` 多次 Stop 去重，不补扫历史。
-- `repeat: true` 在 N、2N、3N……触发；`false` 在 N 轮触发一次。同会话、同规则 ID、同边界不会重复执行。
-- 修改规则保留 ID；新建 ID 表示新规则。修改阈值、启用规则只作用于未来边界，不补发历史动作；单次规则已经触发后，改阈值也不重放。
-- 全局或单规则关闭后继续计数，取消未开始的排队动作；已经开始的动作仍收尾。计数不随压缩、更新或恢复聊天重置。
-- 多条通知当轮合并显示；其他动作排队，每个普通 Stop 仅启动一条，按到期及规则顺序执行。剩余任务在后续普通 Stop 顺延；排队状态不拦输入。已经开始的维护期间拒绝新输入，需稍后重新发送。
-- 每个任务保存触发时的规则快照，修改配置不会悄悄改变已触发任务内容。
-- 失败和未知结果占用当前边界，不自动重试，以免重复新建聊天或执行任务。维护超过 10 分钟会在下一次 hook / status 时释放门禁。
-
-`status` 包含会话累计轮次、`rule_id`、触发轮次、动作状态、错误和 `queuedCount`。关键状态：`queued` 等待，`awaiting_summary` / `awaiting_prompt` 模型续写，`succeeded` 已确认本地动作 / 压缩完成，`handoff_reported` 模型报告创建回执，`prompt_reported` 模型报告提示执行完毕，`checkpoint_only` 只保存了摘要，`failed` / `unknown` 失败 / 结果未确认。
-
-## 新聊天与压缩的实际边界
-
-`handoff` 依赖当前 Codex 提供 `create_thread`。模型生成摘要并在相同项目创建新的本地聊天；工具不可用时只保存摘要。不会 fork 全历史、启动另一实例接管原聊天或自动切换桌面选中的聊天。`handoff_reported` 是模型回执而非脚本独立核验；`receipt.status` 区分 `created` 和 `queued`。
-
-`compact` 需先运行：
-
-```powershell
-python .\hooks\run.py doctor
-```
-
-接口只操作已有服务器中加载的会话，核对 transcript 路径并等待 idle。当前这台 Windows 桌面的聊天在默认 daemon 为 `notLoaded`，因此不支持从该接口直接压缩当前桌面聊天。用户可手动 `/compact`，或使用 `checkpoint` / `handoff`。
-
-压缩 API 没有原子的 `ifIdle` 条件，执行时会替换当时活跃任务。等待空闲和输入门禁只能缩小竞态；其他 Stop 续写或 hook 错误可能使门禁失效。只有压缩完成通知 / `PostCompact` 才标记成功；请求 ACK 只算 `submitted`，断连结果未知不重试。
-
-## 从旧单独 Hook 迁移
-
-```powershell
-python .\hooks\run.py init --legacy .\config.json
-python .\hooks\run.py uninstall
-```
-
-第一步仅在用户配置不存在时迁移旧格式，映射稳定规则 ID `default`，保留统计，并在事务中升级旧 SQLite jobs 表，旧表保留为 `jobs_legacy_v1`。第二步仅移除全局 `hooks.json` 内旧 Turn Guard handlers，保留其他钩子及其 matcher，修改前备份。它不卸载插件。随后按插件安装步骤注册，确保仅有一个 Turn Guard 事件来源。
-
-用户数据默认在 `$CODEX_HOME/turn-guard/`：`config.json`、`turns.sqlite3`、`handoffs/*.md`、`worker.log`。插件执行入口禁止向 cache 写 bytecode；数据保存在 cache 外。摘要可能包含项目内容。
-
-## 验证与依据
+运行测试：
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-测试使用临时目录、模拟事件和服务器，覆盖多规则、迁移、队列、幂等、中文编码、失败状态以及 WebSocket 传输，不执行真实压缩或新建聊天。
+模拟一个其他 Agent 的完成事件：
 
-- [构建 Codex 插件](https://developers.openai.com/codex/plugins/build)
-- [Hooks 与信任](https://learn.chatgpt.com/docs/hooks)
-- [App Server 压缩接口](https://learn.chatgpt.com/docs/app-server#trigger-thread-compaction)
+```powershell
+$env:TURN_GUARD_HOME = "$env:TEMP\TurnGuard-demo"
+python .\turn_guard.py init
+'{"provider":"test-agent","event_type":"turn_completed","session_id":"demo","turn_id":"1","capabilities":["notify"]}' |
+  python .\turn_guard.py event
+```
 
-本机核验版本为 CLI `0.169.0-alpha.11.1`、App Server `0.172.0`。实验性接口可能随 Codex 更新变化。
+## 常见问题
+
+**Codex 里看不到设置面板**
+
+确认插件已启用，完整退出并重启 Codex Desktop，再新开聊天。当前聊天不会热加载新安装的 MCP 服务。
+
+**DeepSeek Harness 没有计数**
+
+确认 Cordis 组合已加载适配器，`turnGuardRoot` 和 `configPath` 是绝对路径，且 Harness 中存在 `@deepseek-ai/dsh-session`。适配器只处理已提交的 `turn/end`。
+
+**规则到了但不提醒**
+
+运行 `status` 检查规则是否启用、阈值是否到达，以及 `capabilities` 是否包含该动作。DeepSeek Harness 当前只应声明 `notify`。
+
+**同一轮被计数两次**
+
+检查 `session_id` 和 `turn_id` 是否稳定。不要用时间戳、随机数或每次调用都会变化的 ID 作为 `turn_id`。
+
+**Turn Guard 状态里没有当前会话**
+
+确认 hooks 已启用并信任。0.5.x 新增 `PostModelRequest` 和 `PostToolUse`，升级后需要重新审阅并信任。插件 hooks 使用 `${PLUGIN_ROOT}` 定位脚本，Codex 会把它展开为已安装插件目录。
+
+**修改规则后没有立即触发**
+
+规则修改只作用于后续轮次，不会补发历史动作。已触发的一次性规则也不会因为改阈值而重放。
+
+## 开发与接口
+
+- Codex 生命周期：`Stop`、`UserPromptSubmit`、`PostModelRequest`、`PostToolUse`、`Interrupt`、`PostCompact`
+- 通用生命周期：`turn_completed`、`prompt_submitted`、`interrupted`、`compaction_completed`
+- 状态存储：`turns.sqlite3`
+- 设置面板：Codex MCP App，入口为 `turn_guard_open_settings`
+- DeepSeek Harness：Cordis `session/event` 中的 `turn/end`
+
+相关文档：
+
+- [DeepSeek Harness adapter](adapters/deepseek-harness/README.md)
+- [Codex plugin development](https://developers.openai.com/codex/plugins/build)
+- [Codex hooks](https://learn.chatgpt.com/docs/hooks)
+- [DeepSeek Harness first plugin](https://deepseek-harness.github.io/deepseek-harness/develop/cordis-tutorial/01-first-plugin)
+- [DeepSeek Harness agent lifecycle](https://deepseek-harness.github.io/deepseek-harness/reference/agent-lifecycle)

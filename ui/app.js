@@ -120,7 +120,7 @@
     draft = clone(value.config);
     savedJson = JSON.stringify(draft);
     connected = true;
-    $("version").textContent = value.version || "0.4.0";
+    $("version").textContent = value.version || "0.5.5";
     $("config-path").textContent = value.configPath || "未提供";
     $("data-path").textContent = value.status && value.status.dataDir || value.config.dataDir || "使用 Codex 默认数据目录";
     $("codex-command").textContent = Array.isArray(value.config.codexCommand) ? value.config.codexCommand.join(" ") : "codex";
@@ -221,8 +221,11 @@
     const status = snapshot.status || {};
     const sessions = Array.isArray(status.sessions) ? status.sessions : [];
     const jobs = Array.isArray(status.jobs) ? status.jobs : [];
+    const guard = status.modelTurnGuard || draft.modelTurnGuard || { enabled: false, threshold: 80 };
+    const modelRequests = sessions.reduce((sum, session) => sum + (Number(session.modelRequests) || 0), 0);
     $("stat-sessions").textContent = String(sessions.length);
     $("stat-turns").textContent = String(sessions.reduce((sum, session) => sum + (Number(session.turns) || 0), 0));
+    $("stat-model-requests").textContent = String(modelRequests);
     if (!sessions.some((session) => session.sessionKey === selectedSessionKey)) {
       selectedSessionKey = sessions[0] ? sessions[0].sessionKey : null;
     }
@@ -237,18 +240,24 @@
       sessions.forEach((session, index) => {
         const name = session.cwd || session.session_id || "会话";
         const shortId = session.session_id ? ` · ${session.session_id.slice(0, 8)}` : "";
-        const option = element("option", "", `${index === 0 ? "最近记录 · " : ""}${name}${shortId} · ${session.turns || 0} 轮`);
+        const modelLabel = guard.enabled ? ` · 模型 ${session.modelRequests || 0}/${guard.threshold}` : "";
+        const option = element("option", "", `${index === 0 ? "最近记录 · " : ""}${name}${shortId} · ${session.turns || 0} 轮${modelLabel}`);
         option.value = session.sessionKey;
         sessionSelect.append(option);
       });
       sessionSelect.value = selectedSessionKey;
       sessionSelect.disabled = loading || saving;
       const selected = sessions.find((session) => session.sessionKey === selectedSessionKey);
-      $("progress-turns").textContent = `第 ${selected.turns || 0} 轮`;
+      $("progress-turns").textContent = guard.enabled
+        ? `用户 ${selected.turns || 0} 轮 · 模型 ${selected.modelRequests || 0}/${guard.threshold}`
+        : `第 ${selected.turns || 0} 轮`;
     }
     $("progress-session-hint").textContent = sessions.length
       ? "按所选的最近记录会话预览规则触发进度；这不一定是当前打开的聊天。"
       : "完成一轮后，这里会显示最近记录会话的规则进度。";
+    $("model-guard-summary").textContent = guard.enabled
+      ? `模型请求保护已开启：达到 ${guard.threshold} 次后生成交接摘要并新建会话。`
+      : "模型请求保护未开启，仅统计用户轮次。";
     const sessionsList = $("sessions-list");
     sessionsList.replaceChildren();
     if (!sessions.length) sessionsList.append(element("div", "record-empty", "还没有记录。启用钩子后，完成一轮会话就会显示在这里。"));
@@ -256,7 +265,10 @@
       const row = element("div", "record-row");
       const info = element("div", "record-info");
       info.append(element("div", "record-title", session.cwd || session.session_id || "会话"), element("div", "record-meta", `${session.session_id || ""}${session.updated ? ` · ${shortDate(session.updated)}` : ""}`));
-      row.append(info, element("div", "record-right", `${session.turns || 0} 轮`));
+      const right = element("div", "record-right");
+      right.append(element("span", "", `${session.turns || 0} 轮`));
+      if (guard.enabled) right.append(element("small", "", `模型 ${session.modelRequests || 0}/${guard.threshold}`));
+      row.append(info, right);
       sessionsList.append(row);
     });
     const jobsList = $("jobs-list");
@@ -266,7 +278,10 @@
       const row = element("div", "record-row");
       const info = element("div", "record-info");
       const label = actions[job.action] && actions[job.action].label || job.action || "规则动作";
-      info.append(element("div", "record-title", `${label} · 第 ${job.threshold_turn || "—"} 轮`));
+      const thresholdLabel = job.rule_id === "model-turn-guard"
+        ? `第 ${job.threshold_turn || "—"} 次模型请求`
+        : `第 ${job.threshold_turn || "—"} 轮`;
+      info.append(element("div", "record-title", `${label} · ${thresholdLabel}`));
       const details = [job.rule_id || "", shortDate(job.updated || job.created), job.error || ""].filter(Boolean);
       info.append(element("div", "record-meta", details.join(" · ")));
       const badge = element("span", `record-state${["failed", "error", "unknown"].includes(job.state) ? " is-error" : ""}`, stateLabels[job.state] || job.state || "等待执行");
@@ -482,7 +497,7 @@
     try {
       await rpc("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "codex-turn-guard-settings", version: "0.4.0" },
+        appInfo: { name: "codex-turn-guard-settings", version: "0.5.5" },
         appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
       });
       send({ method: "ui/notifications/initialized", params: {} });

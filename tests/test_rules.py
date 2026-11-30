@@ -52,7 +52,7 @@ class RuleTests(unittest.TestCase):
         return guard.handle_event(self.config, self.event(turn, kind, **fields), self.dispatched.append)
 
     def rows(self, table="jobs"):
-        self.assertIn(table, ("sessions", "turns", "jobs", "jobs_legacy_v1"))
+        self.assertIn(table, ("sessions", "turns", "model_requests", "jobs", "jobs_legacy_v1"))
         with closing(guard.connect(self.config)) as db:
             return [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid")]
 
@@ -87,6 +87,67 @@ class RuleTests(unittest.TestCase):
                           ("later", 6, "succeeded")])
         self.assertEqual(self.dispatched, [])
         self.assertEqual(self.rows("sessions")[0]["turns"], 6)
+
+    def test_portable_event_bridge_counts_and_namespaces_provider(self):
+        self.config["rules"] = [self.rule("notice", 2, "notify", message="第 {turns} 轮")]
+        base = {
+            "provider": "deepseek-harness", "event_type": "turn_completed",
+            "session_id": "shared-session", "turn_id": "ds-turn-1",
+            "capabilities": ["notify", "checkpoint", "prompt"],
+        }
+        self.assertEqual(guard.handle_event(self.config, base, self.dispatched.append), {})
+        second = {**base, "turn_id": "ds-turn-2"}
+        output = guard.handle_event(self.config, second, self.dispatched.append)
+        self.assertIn("第 2 轮", output["systemMessage"])
+        self.assertEqual(self.rows("sessions")[0]["turns"], 2)
+        self.assertEqual(guard.identity({**base, "provider": "other-agent"})[0] !=
+                         guard.identity(base)[0], True)
+
+    def test_portable_event_bridge_skips_unsupported_action(self):
+        self.config["rules"] = [self.rule("compact", 1, "compact")]
+        output = guard.handle_event(self.config, {
+            "provider": "deepseek-harness", "event_type": "turn_completed",
+            "session_id": "portable-session", "turn_id": "turn-1",
+            "capabilities": ["notify", "checkpoint", "prompt"],
+        }, self.dispatched.append)
+        self.assertIn("不支持规则", output["systemMessage"])
+        self.assertEqual(self.rows("jobs"), [])
+
+    def test_model_request_guard_hands_off_at_threshold(self):
+        self.config["modelTurnGuard"] = {"enabled": True, "threshold": 2}
+        first = {"request_id": "request-1", "attempt_number": 1, "status": "completed"}
+        second = {"request_id": "request-2", "attempt_number": 1, "status": "completed"}
+        self.assertEqual(self.emit(1, "PostModelRequest", **first), {})
+        self.assertEqual(self.emit(1, "PostModelRequest", **first), {})
+        self.assertEqual(self.rows("model_requests")[0]["model_requests"], 1)
+        self.assertEqual(self.emit(1, "PostModelRequest", **second), {})
+        self.assertEqual(self.rows("model_requests")[0]["model_requests"], 2)
+        output = self.emit(1, "PostToolUse", tool_name="exec_command")
+        self.assertEqual(output["decision"], "block")
+        self.assertIn("第 2 个模型请求", output["reason"])
+        jobs = self.rows("jobs")
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["rule_id"], "model-turn-guard")
+        self.assertEqual(jobs[0]["state"], "awaiting_summary")
+        self.assertEqual(self.emit(1, "PostToolUse", tool_name="exec_command"), {})
+        self.assertEqual(len(self.rows("jobs")), 1)
+
+    def test_model_request_guard_falls_back_to_stop(self):
+        self.config["modelTurnGuard"] = {"enabled": True, "threshold": 1}
+        self.emit(1, "PostModelRequest", request_id="request-1", attempt_number=1)
+        output = self.emit(1, "Stop")
+        self.assertEqual(output["decision"], "block")
+        self.assertEqual(self.rows("jobs")[0]["rule_id"], "model-turn-guard")
+        self.assertEqual(guard.status(self.config)["sessions"][0]["modelRequests"], 1)
+
+    def test_model_request_guard_ignores_subagent_requests(self):
+        self.config["modelTurnGuard"] = {"enabled": True, "threshold": 1}
+        output = self.emit(
+            1, "PostModelRequest", request_id="request-1", attempt_number=1,
+            agent_id="subagent")
+        self.assertEqual(output, {})
+        self.assertEqual(self.rows("model_requests"), [])
+        self.assertEqual(self.rows("sessions"), [])
 
     def test_same_boundary_notifications_merge_with_active_maintenance(self):
         self.config["rules"] = [

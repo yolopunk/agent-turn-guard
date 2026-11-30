@@ -198,12 +198,17 @@ class TurnGuardTests(unittest.TestCase):
         self.assertEqual(output["decision"], "block")
         self.assertIn(job["id"], output["reason"])
         self.assertIn("create_thread", output["reason"])
+        self.assertIn("当前旧会话必须立即结束", output["reason"])
+        self.assertIn("active goal", output["reason"])
+        self.assertIn("paused", output["reason"])
         self.assertEqual(self.dispatched, [])
         self.assertNotIn("decision", self.emit())
         new_thread_id = str(uuid.uuid4())
         message = self.summary_message(job["id"], {"status": "created", "threadId": new_thread_id})
         continuation = self.emit(stop_hook_active=True, last_assistant_message=message)
         self.assertNotIn("decision", continuation)
+        self.assertIs(continuation["continue"], False)
+        self.assertIn("旧会话已停止", continuation["systemMessage"])
         self.assertEqual(self.dispatched, [job["id"]])
         self.assertEqual(self.rows("sessions")[0]["turns"], 1)
         self.assertEqual(self.rows("jobs")[0]["state"], "pending")
@@ -224,9 +229,10 @@ class TurnGuardTests(unittest.TestCase):
     def test_queued_receipt_remains_a_report_not_verified_success(self):
         job, _ = self.make_job("handoff")
         queued_id = str(uuid.uuid4())
-        self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
+        continuation = self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
             job["id"], {"status": "queued", "clientThreadId": queued_id},
         ))
+        self.assertIs(continuation["continue"], False)
         factory = Mock(side_effect=AssertionError("No RPC for queued handoff"))
         guard.run_job(self.config, job["id"], rpc_factory=factory)
         self.assertEqual(self.rows("jobs")[0]["state"], "handoff_reported")
@@ -236,9 +242,10 @@ class TurnGuardTests(unittest.TestCase):
 
     def test_unavailable_creation_saves_checkpoint_without_rpc(self):
         job, _ = self.make_job("handoff")
-        self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
+        continuation = self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
             job["id"], {"status": "unavailable", "reason": "当前没有 create_thread 工具"},
         ))
+        self.assertNotIn("continue", continuation)
         factory = Mock(side_effect=AssertionError("No RPC fallback allowed"))
         guard.run_job(self.config, job["id"], rpc_factory=factory)
         factory.assert_not_called()
@@ -447,7 +454,9 @@ class TurnGuardTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(second["description"], original["description"])
         self.assertEqual(second["hooks"]["PreToolUse"], original["hooks"]["PreToolUse"])
-        for event in ("Stop", "UserPromptSubmit", "PostCompact", "Interrupt"):
+        for event in (
+                "Stop", "UserPromptSubmit", "PostModelRequest", "PostToolUse",
+                "PostCompact", "Interrupt"):
             handlers = [handler for group in second["hooks"][event] for handler in group["hooks"]]
             self.assertEqual(sum(guard.is_our_handler(handler) for handler in handlers), 1)
         self.assertEqual(second["hooks"]["Stop"][0], original["hooks"]["Stop"][0])

@@ -52,6 +52,32 @@
           }
         ]
       }
+    ],
+    "PostModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "timeout": 5,
+            "statusMessage": "Codex Turn Guard"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/hooks/run.py\" hook",
+            "timeout": 5,
+            "statusMessage": "Codex Turn Guard"
+          }
+        ]
+      }
     ]
   }
 }

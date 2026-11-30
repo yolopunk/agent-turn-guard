@@ -17,9 +17,16 @@ DEFAULT_CONFIG = {
         "id": "default", "enabled": True, "threshold": 95,
         "repeat": True, "action": "handoff",
     }],
+    "modelTurnGuard": {
+        "enabled": False,
+        "threshold": 80,
+    },
     "codexCommand": ["codex"],
 }
-ROOT_FIELDS = {"version", "enabled", "rules", "codexCommand", "dataDir", "socketPath"}
+ROOT_FIELDS = {
+    "version", "enabled", "rules", "modelTurnGuard", "codexCommand", "dataDir", "socketPath",
+}
+MODEL_TURN_GUARD_FIELDS = {"enabled", "threshold", "prompt"}
 RULE_FIELDS = {"id", "enabled", "threshold", "repeat", "action", "message", "prompt"}
 ACTIONS = {"notify", "checkpoint", "handoff", "compact", "prompt"}
 
@@ -28,9 +35,24 @@ def _codex_home():
     return Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser().resolve()
 
 
+def _portable_home():
+    override = os.environ.get("TURN_GUARD_HOME")
+    if override:
+        return Path(override).expanduser().resolve()
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "TurnGuard"
+    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "turn-guard"
+
+
 def default_config_path():
     override = os.environ.get("TURN_GUARD_CONFIG")
-    return Path(override).expanduser().resolve() if override else _codex_home() / "turn-guard" / "config.json"
+    if override:
+        return Path(override).expanduser().resolve()
+    # Keep existing Codex installations stable; portable runtimes can opt into
+    # an agent-neutral location with TURN_GUARD_HOME.
+    if os.environ.get("TURN_GUARD_HOME"):
+        return _portable_home() / "config.json"
+    return _codex_home() / "turn-guard" / "config.json"
 
 
 def _unknown_fields(document, allowed, label):
@@ -100,12 +122,29 @@ def normalize_config(config, base_dir=None):
         if action == "notify":
             normalized_rule.setdefault("message", "已完成 {turns} 轮")
         result["rules"].append(normalized_rule)
+    model_guard = document.get("modelTurnGuard", copy.deepcopy(DEFAULT_CONFIG["modelTurnGuard"]))
+    if not isinstance(model_guard, dict):
+        raise ValueError("modelTurnGuard must be an object")
+    _unknown_fields(model_guard, MODEL_TURN_GUARD_FIELDS, "modelTurnGuard")
+    model_threshold = model_guard.get("threshold", 80)
+    if type(model_threshold) is not int or model_threshold < 1:
+        raise ValueError("modelTurnGuard.threshold must be a positive integer")
+    normalized_model_guard = {
+        "enabled": _boolean(model_guard, "enabled", default=False),
+        "threshold": model_threshold,
+    }
+    if "prompt" in model_guard:
+        if not isinstance(model_guard["prompt"], str):
+            raise ValueError("modelTurnGuard.prompt must be a string")
+        normalized_model_guard["prompt"] = model_guard["prompt"]
+    result["modelTurnGuard"] = normalized_model_guard
     command = document.get("codexCommand", ["codex"])
     if not isinstance(command, list) or not command or any(
             not isinstance(part, str) or not part.strip() for part in command):
         raise ValueError("codexCommand must be a nonempty array of nonempty strings")
     result["codexCommand"] = command.copy()
-    data_dir = document.get("dataDir", str(_codex_home() / "turn-guard"))
+    data_dir = document.get("dataDir", str(_portable_home() if os.environ.get("TURN_GUARD_HOME")
+                                             else _codex_home() / "turn-guard"))
     if not isinstance(data_dir, str) or not data_dir.strip():
         raise ValueError("dataDir must be a nonempty string")
     data_path = Path(data_dir).expanduser()

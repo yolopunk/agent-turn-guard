@@ -57,6 +57,18 @@ def connect(config):
             session_key TEXT NOT NULL, turn_id TEXT NOT NULL,
             PRIMARY KEY (session_key, turn_id)
         );
+        CREATE TABLE IF NOT EXISTS model_requests (
+            session_key TEXT PRIMARY KEY,
+            model_requests INTEGER NOT NULL DEFAULT 0,
+            last_turn_id TEXT,
+            updated REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS model_request_events (
+            session_key TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            updated REAL NOT NULL,
+            PRIMARY KEY (session_key, request_key)
+        );
     """)
     # Replace the old single-rule unique constraint, preserving the original
     # table as a backup. Serialize this check with other hook processes.
@@ -90,16 +102,117 @@ def normalized_path(path):
     return os.path.normcase(os.path.abspath(path)) if path else ""
 
 
+CODEX_EVENT_TYPES = {
+    "Stop": "turn_completed",
+    "UserPromptSubmit": "prompt_submitted",
+    "PostModelRequest": "model_request_completed",
+    "PostToolUse": "tool_completed",
+    "PostCompact": "compaction_completed",
+    "Interrupt": "interrupted",
+}
+EVENT_TYPES = {
+    "turn_completed", "prompt_submitted", "model_request_completed",
+    "tool_completed", "compaction_completed", "interrupted",
+}
+GENERIC_ACTIONS = {"notify", "checkpoint", "handoff", "prompt"}
+
+
+def normalize_event(event):
+    """Map Codex hook payloads and portable adapter events to one lifecycle shape."""
+    if not isinstance(event, dict):
+        raise ValueError("Event must be a JSON object")
+    normalized = dict(event)
+    hook_name = event.get("hook_event_name")
+    if hook_name is not None:
+        event_type = CODEX_EVENT_TYPES.get(hook_name)
+        if event_type is None:
+            return None
+        provider = event.get("provider", "codex")
+    else:
+        event_type = event.get("event_type")
+        provider = event.get("provider")
+    if event_type not in EVENT_TYPES:
+        return None
+    if not isinstance(provider, str) or not provider.strip():
+        raise ValueError("provider must be a nonempty string")
+    normalized.update(provider=provider, event_type=event_type)
+    normalized["agent_id"] = event.get("agent_id", event.get("adapter_id"))
+    normalized["transcript_path"] = event.get("transcript_path", event.get("transcript_ref"))
+    normalized["stop_hook_active"] = event.get("stop_hook_active", event.get("maintenance_active", False))
+    normalized["last_assistant_message"] = event.get(
+        "last_assistant_message", event.get("assistant_output", ""))
+    normalized["is_subagent"] = bool(event.get("agent_id")) if hook_name is not None else bool(
+        event.get("is_subagent", False))
+    return normalized
+
+
 def identity(event):
+    event = normalize_event(event) or event
     session_id = event.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return None
     transcript = event.get("transcript_path")
     if transcript is not None and not isinstance(transcript, str):
         raise ValueError("transcript_path must be a string or null")
-    # Forks can share a session_id. Keep their transcript paths in the key.
-    key = hashlib.sha256((session_id + "\0" + normalized_path(transcript)).encode()).hexdigest()
+    # Preserve legacy Codex keys; namespace portable adapters to avoid collisions.
+    base = session_id + "\0" + normalized_path(transcript)
+    provider = event.get("provider", "codex")
+    agent_id = event.get("agent_id")
+    if provider != "codex" or agent_id:
+        base = provider + "\0" + str(agent_id or "") + "\0" + base
+    key = hashlib.sha256(base.encode()).hexdigest()
     return key, session_id, transcript
+
+
+def upsert_session(db, event, key, session_id, transcript):
+    candidates = list(dict.fromkeys(value for value in (
+        event.get("thread_id"),
+        os.environ.get("CODEX_THREAD_ID") if event["provider"] == "codex" else None,
+        session_id)
+        if isinstance(value, str) and value))
+    db.execute("""INSERT INTO sessions
+        (key, session_id, transcript_path, candidates, cwd, model, updated)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET
+        candidates=excluded.candidates, cwd=excluded.cwd,
+        model=excluded.model, updated=excluded.updated""",
+        (key, session_id, transcript, json.dumps(candidates), event.get("cwd"),
+         event.get("model"), time.time()))
+
+
+def increment_model_requests(db, key, event):
+    turn_id = event["turn_id"]
+    request_id = event.get("request_id")
+    attempt_number = event.get("attempt_number")
+    if isinstance(request_id, str) and request_id:
+        request_key = f"{request_id}:{attempt_number}"
+    else:
+        request_key = hashlib.sha256(json.dumps({
+            "turn_id": turn_id,
+            "response_id": event.get("response_id"),
+            "status": event.get("status"),
+            "token_usage": event.get("token_usage"),
+        }, sort_keys=True).encode()).hexdigest()
+    inserted = db.execute("""INSERT OR IGNORE INTO model_request_events
+        (session_key, request_key, updated) VALUES (?, ?, ?)""",
+        (key, request_key, time.time())).rowcount
+    if not inserted:
+        return model_request_count(db, key)
+    db.execute("""INSERT INTO model_requests
+        (session_key, model_requests, last_turn_id, updated)
+        VALUES (?, 1, ?, ?) ON CONFLICT(session_key) DO UPDATE SET
+        model_requests=model_requests + 1,
+        last_turn_id=excluded.last_turn_id,
+        updated=excluded.updated""", (key, turn_id, time.time()))
+    return db.execute(
+        "SELECT model_requests FROM model_requests WHERE session_key=?", (key,)
+    ).fetchone()[0]
+
+
+def model_request_count(db, key):
+    row = db.execute(
+        "SELECT model_requests FROM model_requests WHERE session_key=?", (key,)
+    ).fetchone()
+    return row[0] if row else 0
 
 
 def expire_jobs(db):
@@ -130,10 +243,10 @@ def warning(text):
     return {"systemMessage": "[Turn Guard] " + text}
 
 
-def summary_prompt(job_id, count, rule=None):
+def summary_prompt(job_id, count, rule=None, trigger_label="完成轮次"):
     rule = rule or {"action": "handoff"}
     summary_instructions = (
-        f"用户配置的会话维护已在第 {count} 个完成轮次触发。现在生成交接摘要。"
+        f"用户配置的会话维护已在第 {count} 个{trigger_label}触发。现在生成交接摘要。"
         "摘要需包含：用户的原始目标和最新要求、已确认的约束、已完成及已验证的工作、"
         "当前仓库和分支及关键文件绝对路径、未完成任务的明确下一步、已知风险和阻塞。"
         "不要加入凭证。若工作已完成，明确写出，不要新增任务。"
@@ -145,7 +258,7 @@ def summary_prompt(job_id, count, rule=None):
         return (summary_instructions + "\n只输出摘要，不调用工具、不新建聊天、不修改业务文件。\n"
                 f"<turn-guard-summary:{job_id}>\n摘要\n</turn-guard-summary:{job_id}>")
     return summary_instructions + (
-        f"用户配置的会话维护已在第 {count} 个完成轮次触发。现在只生成交接摘要，"
+        f"用户配置的会话维护已在第 {count} 个{trigger_label}触发。现在只生成交接摘要，"
         "随后按下述步骤新建聊天，不继续修改业务文件。摘要需包含：用户的原始目标和最新要求、已确认的约束、"
         "已完成及已验证的工作、当前仓库和分支及关键文件绝对路径、未完成任务的明确下一步、"
         "已知风险和阻塞。不要加入凭证。若工作已完成，明确写出，不要新增任务。"
@@ -154,6 +267,9 @@ def summary_prompt(job_id, count, rule=None):
         "没有匹配项目时使用 projectless，并在 prompt 中写明原工作目录的绝对路径，"
         "要求核实访问权限后仅在该目录继续原任务。不要选择其他项目或新建 worktree。"
         "新聊天的 prompt 应要求：先读相关文件，继续明确未完成的工作；已完成则确认并等待用户。"
+        "新会话创建成功后，当前旧会话必须立即结束，不要继续原目标或启动后续自动工作。"
+        "如果当前旧会话存在 active goal，先把该 goal 标为 paused，不要标成 blocked 或 complete；"
+        "随后立即结束，不要执行其他工具。"
         "不要使用 fork（它会复制历史）、CLI 或另起 app-server 代替 create_thread。"
         "若工具不可用、调用失败或需要用户补信息，就停止新建并保留摘要。"
         "只把工具真实回执中的 threadId 或 clientThreadId 写入结果，不猜测 ID，不重复新建。"
@@ -165,6 +281,27 @@ def summary_prompt(job_id, count, rule=None):
         '或 {"status":"queued","clientThreadId":"工具返回的ID"}，'
         '或 {"status":"unavailable","reason":"实际原因"}。'
     )
+
+
+def portable_summary_prompt(job_id, count, rule=None):
+    rule = rule or {"action": "handoff"}
+    instructions = (
+        f"用户配置的会话维护已在第 {count} 个完成轮次触发。生成交接摘要，包含用户目标和最新要求、"
+        "已确认约束、已完成及已验证的工作、关键文件、下一步、风险和阻塞。不要包含凭证。"
+    )
+    if rule.get("prompt"):
+        instructions += "\n用户补充要求：\n" + rule["prompt"]
+    if rule["action"] == "checkpoint":
+        return (instructions + "\n只输出摘要，不调用工具、不新建会话、不修改项目文件。\n"
+                f"<turn-guard-summary:{job_id}>\n摘要\n</turn-guard-summary:{job_id}>")
+    return (instructions + "\n如果运行环境提供新建会话能力，使用其原生方式创建新会话并传入摘要；"
+            "创建成功后结束旧会话，不继续原目标；若能力不可用或失败，停止并保留摘要。"
+            "不要猜测会话 ID。\n"
+            f"<turn-guard-summary:{job_id}>\n摘要\n</turn-guard-summary:{job_id}>\n"
+            f"在 <turn-guard-result:{job_id}> 与 </turn-guard-result:{job_id}> 之间输出 JSON："
+            '{"status":"created","sessionId":"实际返回的 ID"}、'
+            '{"status":"queued","clientSessionId":"实际返回的 ID"} 或 '
+            '{"status":"unavailable","reason":"实际原因"}。')
 
 
 def prompt_instruction(job_id, rule):
@@ -201,20 +338,76 @@ def extract_receipt(message, job_id):
     return {"status": "unavailable", "reason": "No valid creation receipt returned; inspect the chat before creating another"}
 
 
+def extract_portable_receipt(message, job_id):
+    start, end = f"<turn-guard-result:{job_id}>", f"</turn-guard-result:{job_id}>"
+    try:
+        result = json.loads(message.split(start, 1)[1].split(end, 1)[0].strip())
+        if not isinstance(result, dict):
+            raise ValueError("Result must be an object")
+        if result.get("status") in ("created", "queued"):
+            field = "sessionId" if result["status"] == "created" else "clientSessionId"
+            value = result.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("Session receipt must contain a nonempty ID")
+            return result
+        if result.get("status") == "unavailable":
+            return result
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError):
+        pass
+    return {"status": "unavailable", "reason": "No valid session creation receipt returned; inspect the runtime before retrying"}
+
+
 def cancel_disabled_jobs(db, key, config):
     enabled_ids = {rule["id"] for rule in config["rules"]
                    if config["enabled"] and rule["enabled"]}
     for row in db.execute("SELECT id, rule_id FROM jobs WHERE session_key=? AND state='queued'", (key,)):
-        if row["rule_id"] not in enabled_ids:
+        model_guard_disabled = (
+            row["rule_id"] == "model-turn-guard"
+            and (not config["enabled"] or not config["modelTurnGuard"]["enabled"])
+        )
+        if model_guard_disabled or (
+                row["rule_id"] != "model-turn-guard" and row["rule_id"] not in enabled_ids):
             update_job(db, row["id"], "cancelled", error="Rule was disabled or removed before starting")
 
 
-def enqueue_due_rules(db, key, turn_id, count, config):
+def enqueue_model_guard(db, key, turn_id, config):
+    guard = config["modelTurnGuard"]
+    if not config["enabled"] or not guard["enabled"]:
+        return False
+    count = model_request_count(db, key)
+    if count < guard["threshold"]:
+        return False
+    if db.execute(
+            "SELECT 1 FROM jobs WHERE session_key=? AND rule_id='model-turn-guard'", (key,)
+    ).fetchone():
+        return False
+    rule = {
+        "id": "model-turn-guard",
+        "enabled": True,
+        "threshold": guard["threshold"],
+        "repeat": False,
+        "action": "handoff",
+    }
+    if guard.get("prompt"):
+        rule["prompt"] = guard["prompt"]
+    return bool(db.execute("""INSERT OR IGNORE INTO jobs
+        (id, session_key, turn_id, rule_id, rule_payload, threshold_turn,
+         action, state, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (str(uuid.uuid4()), key, turn_id, rule["id"],
+         json.dumps(rule, ensure_ascii=False), count, "handoff", "queued",
+         time.time(), time.time())).rowcount)
+
+
+def enqueue_due_rules(db, key, turn_id, count, config, capabilities=None):
     messages = []
+    unsupported = []
     if not config["enabled"]:
-        return messages
+        return messages, unsupported
     for rule in config["rules"]:
         if not rule["enabled"] or count % rule["threshold"]:
+            continue
+        if capabilities is not None and rule["action"] not in capabilities:
+            unsupported.append(rule["id"])
             continue
         if not rule["repeat"]:
             if count != rule["threshold"] or db.execute(
@@ -230,10 +423,10 @@ def enqueue_due_rules(db, key, turn_id, count, config):
              rule["action"], state, time.time(), time.time())).rowcount
         if inserted and notify:
             messages.append(rule.get("message", "已完成 {turns} 轮").replace("{turns}", str(count)))
-    return messages
+    return messages, unsupported
 
 
-def start_queued_job(db, key, turn_id):
+def start_queued_job(db, key, turn_id, provider="codex"):
     job = db.execute("SELECT * FROM jobs WHERE session_key=? AND state='queued' "
                      "ORDER BY created, rowid LIMIT 1", (key,)).fetchone()
     if not job:
@@ -245,22 +438,29 @@ def start_queued_job(db, key, turn_id):
     db.execute("UPDATE jobs SET state=?, turn_id=?, updated=? WHERE id=?",
                (state, turn_id, time.time(), job["id"]))
     if state == "awaiting_summary":
-        return {"decision": "block", "reason": summary_prompt(job["id"], job["threshold_turn"], rule)}, None
+        prompt = (summary_prompt if provider == "codex" else portable_summary_prompt)
+        if provider == "codex" and job["rule_id"] == "model-turn-guard":
+            reason = prompt(
+                job["id"], job["threshold_turn"], rule, trigger_label="模型请求")
+        else:
+            reason = prompt(job["id"], job["threshold_turn"], rule)
+        return {"decision": "block", "reason": reason}, None
     if state == "awaiting_prompt":
         return {"decision": "block", "reason": prompt_instruction(job["id"], rule)}, None
     return warning(f"第 {job['threshold_turn']} 轮触发规则 {job['rule_id']}，正在等待空闲并压缩上下文。"), job["id"]
 
 
 def handle_event(config, event, dispatch):
-    """Return hook JSON. dispatch(job_id) runs only after the transaction commits."""
+    """Process one Codex or portable lifecycle event."""
     config = normalize_config(config)
+    event = normalize_event(event)
+    if not event:
+        return {}
     ident = identity(event)
     if not ident:
         return warning("缺少 session_id，已跳过此事件。")
     key, session_id, transcript = ident
-    kind = event.get("hook_event_name")
-    if kind not in ("Stop", "UserPromptSubmit", "PostCompact", "Interrupt"):
-        return {}
+    kind = event["event_type"]
     db = connect(config)
     job_to_start = None
     output = {}
@@ -269,24 +469,44 @@ def handle_event(config, event, dispatch):
         expire_jobs(db)
         cancel_disabled_jobs(db, key, config)
         job = busy_job(db, key)
-        if kind == "UserPromptSubmit":
+        if kind == "model_request_completed":
+            turn_id = event.get("turn_id")
+            if event["is_subagent"]:
+                pass
+            elif not isinstance(turn_id, str) or not turn_id:
+                output = warning("PostModelRequest 缺少 turn_id，已跳过模型请求计数。")
+            else:
+                upsert_session(db, event, key, session_id, transcript)
+                increment_model_requests(db, key, event)
+        elif kind == "tool_completed":
+            turn_id = event.get("turn_id")
+            if event["is_subagent"]:
+                pass
+            elif not isinstance(turn_id, str) or not turn_id:
+                output = warning("PostToolUse 缺少 turn_id，已跳过模型请求保护。")
+            else:
+                upsert_session(db, event, key, session_id, transcript)
+                if not job and enqueue_model_guard(db, key, turn_id, config):
+                    output, job_to_start = start_queued_job(
+                        db, key, turn_id, event["provider"])
+        elif kind == "prompt_submitted":
             if job:
                 output = {"decision": "block", "reason": (
                     f"Turn Guard 正在执行 {job['action']}（{job['state']}）。"
                     "本次输入尚未提交，请稍后重新发送。可运行 turn_guard.py status 查看状态。")}
-        elif kind == "Interrupt":
+        elif kind == "interrupted":
             if job and job["state"] in ("awaiting_summary", "awaiting_prompt"):
                 update_job(db, job["id"], "failed", error="Maintenance continuation was interrupted")
-        elif kind == "PostCompact":
+        elif kind == "compaction_completed":
             if job and job["action"] == "compact" and job["state"] in ("submitting", "submitted"):
                 update_job(db, job["id"], "succeeded")
                 output = warning(f"第 {job['threshold_turn']} 轮的上下文压缩已完成。")
-        elif event.get("agent_id"):
+        elif event["is_subagent"]:
             pass
         else:
             turn_id = event.get("turn_id")
             if not isinstance(turn_id, str) or not turn_id:
-                output = warning("Stop 缺少 turn_id，已跳过，避免重复计数。")
+                output = warning("事件缺少 turn_id，已跳过，避免重复计数。")
             elif job and job["state"] in ("awaiting_summary", "awaiting_prompt") and job["turn_id"] == turn_id:
                 if event.get("stop_hook_active"):
                     message = event.get("last_assistant_message") or ""
@@ -298,37 +518,52 @@ def handle_event(config, event, dispatch):
                     else:
                         summary = extract_summary(message, job["id"])
                         if summary:
-                            receipt = (extract_receipt(message, job["id"]) if job["action"] == "handoff"
-                                       else {"status": "checkpoint"})
+                            if job["action"] == "handoff":
+                                receipt = (extract_receipt(message, job["id"])
+                                           if event["provider"] == "codex" else
+                                           extract_portable_receipt(message, job["id"]))
+                            else:
+                                receipt = {"status": "checkpoint"}
                             update_job(db, job["id"], "pending", summary=summary,
                                        receipt=json.dumps(receipt, ensure_ascii=False))
                             job_to_start = job["id"]
-                            output = warning("摘要已收到，正在保存交接记录。可用 status 查看结果。")
+                            if job["action"] == "handoff" and receipt["status"] in ("created", "queued"):
+                                output = {
+                                    "continue": False,
+                                    "stopReason": "Turn Guard 已完成新会话交接，旧会话停止继续。",
+                                    "systemMessage": "[Turn Guard] 新会话已创建，旧会话已停止继续。",
+                                }
+                            else:
+                                output = warning("摘要已收到，正在保存交接记录。可用 status 查看结果。")
                         else:
                             update_job(db, job["id"], "failed", error="Summary markers were not returned")
                             output = warning("摘要缺少标记。可在 status 中查看原因。")
             else:
-                candidates = list(dict.fromkeys(value for value in (
-                    event.get("thread_id"), os.environ.get("CODEX_THREAD_ID"), session_id)
-                    if isinstance(value, str) and value))
-                db.execute("""INSERT INTO sessions
-                    (key, session_id, transcript_path, candidates, cwd, model, updated)
-                    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET
-                    candidates=excluded.candidates, cwd=excluded.cwd,
-                    model=excluded.model, updated=excluded.updated""",
-                    (key, session_id, transcript, json.dumps(candidates), event.get("cwd"),
-                     event.get("model"), time.time()))
+                upsert_session(db, event, key, session_id, transcript)
                 inserted = db.execute("INSERT OR IGNORE INTO turns VALUES (?, ?)", (key, turn_id)).rowcount
                 if inserted:
                     db.execute("UPDATE sessions SET turns = turns + 1 WHERE key = ?", (key,))
                 count = db.execute("SELECT turns FROM sessions WHERE key = ?", (key,)).fetchone()[0]
-                messages = enqueue_due_rules(db, key, turn_id, count, config) if inserted else []
+                enqueue_model_guard(db, key, turn_id, config)
+                capabilities = None
+                if event["provider"] != "codex":
+                    supplied = event.get("capabilities", ["notify"])
+                    if not isinstance(supplied, list) or any(
+                            not isinstance(value, str) for value in supplied):
+                        raise ValueError("capabilities must be an array of action names")
+                    capabilities = set(supplied) & GENERIC_ACTIONS
+                messages, unsupported = enqueue_due_rules(
+                    db, key, turn_id, count, config, capabilities) if inserted else ([], [])
                 # A continuation requested by another hook is not a safe point
                 # to start our own. Keep due work queued for a later normal Stop.
                 if not job and not event.get("stop_hook_active"):
-                    output, job_to_start = start_queued_job(db, key, turn_id)
+                    output, job_to_start = start_queued_job(
+                        db, key, turn_id, event["provider"])
                 if messages:
                     notice = warning("；".join(messages))["systemMessage"]
+                    output["systemMessage"] = output.get("systemMessage", "") + notice
+                if unsupported:
+                    notice = warning("当前适配器不支持规则：" + ", ".join(unsupported))["systemMessage"]
                     output["systemMessage"] = output.get("systemMessage", "") + notice
         db.execute("COMMIT")
         if job_to_start:
@@ -470,8 +705,10 @@ def status(config):
     try:
         expire_jobs(db)
         sessions = [dict(row) for row in db.execute(
-            "SELECT key AS sessionKey, session_id, transcript_path, cwd, turns, updated "
-            "FROM sessions ORDER BY updated DESC")]
+            "SELECT s.key AS sessionKey, s.session_id, s.transcript_path, s.cwd, s.turns, "
+            "COALESCE(m.model_requests, 0) AS modelRequests, s.updated "
+            "FROM sessions s LEFT JOIN model_requests m ON m.session_key = s.key "
+            "ORDER BY s.updated DESC")]
         triggered_by_session = {}
         for row in db.execute("SELECT DISTINCT session_key, rule_id FROM jobs"):
             triggered_by_session.setdefault(row["session_key"], []).append(row["rule_id"])
@@ -482,6 +719,7 @@ def status(config):
             "FROM jobs ORDER BY created DESC LIMIT 50")]
         queued = db.execute("SELECT COUNT(*) FROM jobs WHERE state='queued'").fetchone()[0]
         return {"enabled": config["enabled"], "rules": config["rules"],
+                "modelTurnGuard": config["modelTurnGuard"],
                 "dataDir": config["dataDir"], "sessions": sessions, "jobs": jobs, "queuedCount": queued}
     finally:
         db.close()
@@ -510,7 +748,9 @@ def install_hooks(config_path, home, remove=False):
     original = hooks_path.read_bytes() if hooks_path.exists() else None
     document = json.loads(original.decode("utf-8-sig")) if original is not None else {"hooks": {}}
     hooks = document.setdefault("hooks", {})
-    for name in ("Stop", "UserPromptSubmit", "PostCompact", "Interrupt"):
+    for name in (
+            "Stop", "UserPromptSubmit", "PostModelRequest", "PostToolUse",
+            "PostCompact", "Interrupt"):
         groups = []
         for group in hooks.get(name, []):
             handlers = [handler for handler in group.get("hooks", []) if not is_our_handler(handler)]
@@ -518,7 +758,8 @@ def install_hooks(config_path, home, remove=False):
                 groups.append({**group, "hooks": handlers})
         if not remove:
             groups.append({"hooks": [{"type": "command", "command": hook_handler_command(config_path),
-                                      "timeout": 3 if name == "Interrupt" else 15,
+                                      "timeout": 3 if name == "Interrupt" else (
+                                          5 if name in ("PostModelRequest", "PostToolUse") else 15),
                                       "statusMessage": "Codex Turn Guard"}]})
         if groups:
             hooks[name] = groups
@@ -584,6 +825,30 @@ def change_rule(path, args):
     return {"configPath": str(path), "rules": load_config(path)["rules"]}
 
 
+def change_model_guard(path, args):
+    document = config_document(path)
+    normalized = normalize_config(document, base_dir=path.parent)
+    guard = dict(normalized["modelTurnGuard"])
+    if args.operation == "enable":
+        guard["enabled"] = True
+    elif args.operation == "disable":
+        guard["enabled"] = False
+    else:
+        if args.threshold is not None:
+            guard["threshold"] = args.threshold
+        if args.enabled is not None:
+            guard["enabled"] = args.enabled == "true"
+        if args.prompt is not None:
+            guard["prompt"] = args.prompt
+    document["version"] = 2
+    document["modelTurnGuard"] = guard
+    write_config(path, document)
+    return {
+        "configPath": str(path),
+        "modelTurnGuard": load_config(path)["modelTurnGuard"],
+    }
+
+
 def main():
     # Codex passes UTF-8 JSON even when Windows Python defaults to GBK.
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -592,7 +857,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("hook")
+    sub.add_parser("hook", help="Read a native Codex hook event from stdin")
+    sub.add_parser("event", help="Read a portable agent lifecycle event from stdin")
     sub.add_parser("status")
     sub.add_parser("doctor")
     init = sub.add_parser("init")
@@ -617,6 +883,14 @@ def main():
             rule_parser.add_argument("--enabled", choices=("true", "false"))
             rule_parser.add_argument("--message")
             rule_parser.add_argument("--prompt")
+    model_guard = sub.add_parser("model-guard")
+    model_guard_sub = model_guard.add_subparsers(dest="operation", required=True)
+    for operation in ("set", "enable", "disable"):
+        model_guard_sub.add_parser(operation)
+        if operation == "set":
+            model_guard_sub.choices["set"].add_argument("--threshold", type=int)
+            model_guard_sub.choices["set"].add_argument("--enabled", choices=("true", "false"))
+            model_guard_sub.choices["set"].add_argument("--prompt")
     work = sub.add_parser("work")
     work.add_argument("job_id")
     args = parser.parse_args()
@@ -638,6 +912,8 @@ def main():
                       "config": load_config(config_path if args.config or config_path.exists() else None)}
         elif args.command == "rule":
             output = change_rule(config_path, args)
+        elif args.command == "model-guard":
+            output = change_model_guard(config_path, args)
         elif args.command == "uninstall":
             path = install_hooks(config_path.resolve(), args.home, remove=True)
             output = {"hooksFile": str(path), "legacyHooksRemoved": True,
@@ -646,7 +922,7 @@ def main():
             config = load_config(args.config)
             if not config_path.exists() and args.config is None:
                 initialize_config(config_path)
-        if args.command == "hook":
+        if args.command in ("hook", "event"):
             event = json.load(sys.stdin)
             output = handle_event(config, event, lambda job_id: launch_worker(config_path.resolve(), config, job_id))
         elif args.command == "work":
@@ -658,7 +934,7 @@ def main():
             output = status(config)
         print(json.dumps(output, ensure_ascii=False, indent=None if args.command == "hook" else 2))
     except Exception as exc:
-        if args.command == "hook":
+        if args.command in ("hook", "event"):
             # A counter failure must not hold the user's conversation hostage.
             print(json.dumps(warning(str(exc)), ensure_ascii=False))
         else:

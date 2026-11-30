@@ -62,6 +62,7 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(config["rules"][0]["enabled"])
         self.assertEqual(config["rules"][0]["message"], "已完成 {turns} 轮")
         self.assertFalse(config["rules"][1]["repeat"])
+        self.assertEqual(config["modelTurnGuard"], {"enabled": False, "threshold": 80})
         self.assertEqual(normalize_config({"rules": []})["rules"], [])
 
     def test_invalid_documents_and_rules_are_rejected(self):
@@ -70,6 +71,10 @@ class SettingsTests(unittest.TestCase):
             {"enabled": "false"}, {"rules": {}}, {"typo": True},
             {"codexCommand": []}, {"codexCommand": [" "]},
             {"codexCommand": "codex"}, {"dataDir": 1}, {"socketPath": None},
+            {"modelTurnGuard": []}, {"modelTurnGuard": {"threshold": 0}},
+            {"modelTurnGuard": {"enabled": "yes"}},
+            {"modelTurnGuard": {"prompt": None}},
+            {"modelTurnGuard": {"extra": True}},
             {"threshold": 2, "rules": []},
         ]
         bad_rules = [
@@ -143,6 +148,12 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(path, self.codex_home / "turn-guard" / "config.json")
         self.assertNotIn("dataDir", json.loads(path.read_text(encoding="utf-8")))
         self.assertEqual(load_config()["dataDir"], str(self.codex_home / "turn-guard"))
+
+    def test_portable_home_override_avoids_codex_specific_default(self):
+        portable = self.root / "shared-turn-guard"
+        with patch.dict(os.environ, {"TURN_GUARD_HOME": str(portable)}):
+            self.assertEqual(default_config_path(), portable / "config.json")
+            self.assertEqual(load_config()["dataDir"], str(portable))
 
 
 if __name__ == "__main__":
