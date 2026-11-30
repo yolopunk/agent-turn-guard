@@ -19,6 +19,7 @@ const ADAPTER_DIR = path.dirname(fileURLToPath(import.meta.url))
 const PACKAGE_ROOT = path.resolve(ADAPTER_DIR, '..', '..')
 const DEFAULT_DATA_HOME = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'turn-guard')
 const SUPPORTED_ACTIONS = new Set(['notify', 'handoff'])
+const initializationTasks = new Map()
 
 export const name = 'agent-turn-guard'
 export const inject = ['sessionController', 'workspaceRegistry', 'agents', 'systemPrompt']
@@ -411,14 +412,24 @@ export async function performHandoff(ctx, session, config) {
 }
 
 async function ensureInitialized(config) {
+  const pending = initializationTasks.get(config.configPath)
+  if (pending) return pending
+  const task = (async () => {
+    try {
+      await access(config.configPath, fsConstants.F_OK)
+      return
+    } catch {
+      // The adapter initializes only its own default/shared config path.
+    }
+    await mkdir(path.dirname(config.configPath), { recursive: true })
+    await runPython(config, ['init'])
+  })()
+  initializationTasks.set(config.configPath, task)
   try {
-    await access(config.configPath, fsConstants.F_OK)
-    return
-  } catch {
-    // The adapter initializes only its own default/shared config path.
+    await task
+  } finally {
+    initializationTasks.delete(config.configPath)
   }
-  await mkdir(path.dirname(config.configPath), { recursive: true })
-  await runPython(config, ['init'])
 }
 
 function runPython(config, args) {
