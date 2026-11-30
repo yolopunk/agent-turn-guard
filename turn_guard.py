@@ -930,7 +930,7 @@ def main():
         elif args.command == "uninstall":
             path = install_hooks(config_path.resolve(), args.home, remove=True)
             output = {"hooksFile": str(path), "legacyHooksRemoved": True,
-                      "note": "To uninstall the plugin, use codex plugin remove codex-turn-guard@turn-guard-local."}
+                      "note": "To uninstall the plugin, use Codex's plugin management UI or codex plugin remove."}
         else:
             config = load_config(args.config)
             if not config_path.exists() and args.config is None:

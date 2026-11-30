@@ -1,0 +1,21 @@
+{
+  "name": "agent-turn-guard",
+  "interface": {
+    "displayName": "Agent Turn Guard"
+  },
+  "plugins": [
+    {
+      "name": "codex-turn-guard",
+      "source": {
+        "source": "url",
+        "url": "https://github.com/yolopunk/agent-turn-guard.git",
+        "ref": "main"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -26,11 +26,11 @@ Codex 的 `handoff` 在收到 `create_thread` 返回的 `created` 或 `queued` �
 
 ## Codex 快速开始
 
-在插件目录执行：
+从公开仓库添加 Codex marketplace：
 
 ```powershell
-codex plugin marketplace add F:\Harness\codex --json
-codex plugin add codex-turn-guard@turn-guard-local --json
+codex plugin marketplace add yolopunk/agent-turn-guard --json
+codex plugin add codex-turn-guard@agent-turn-guard --json
 ```
 
 安装后打开 Codex 的 **Settings → Hooks** 或运行 `/hooks`，审阅并信任 Turn Guard 的六条 hooks。然后新开聊天，直接说：
@@ -95,7 +95,7 @@ dsh plugin --profile <profile> add github:yolopunk/agent-turn-guard
 
 ```powershell
 $env:TURN_GUARD_HOME = "$env:LOCALAPPDATA\TurnGuard"
-python F:\Harness\codex\agent-turn-guard\turn_guard.py init
+python <agent-turn-guard-root>\turn_guard.py init
 ```
 
 Agent 每完成一个用户请求，就调用一次 bridge：
@@ -110,7 +110,7 @@ $event = @{
   cwd = (Get-Location).Path
 } | ConvertTo-Json -Compress
 
-$event | python F:\Harness\codex\agent-turn-guard\turn_guard.py event
+$event | python <agent-turn-guard-root>\turn_guard.py event
 ```
 
 bridge 返回 JSON：
@@ -146,8 +146,8 @@ Agent 应把 `systemMessage` 显示在自己的 UI 或事件流中。返回 `dec
 ```text
 请在本机配置 Turn Guard Codex 插件。
 
-1. 检查 codex-turn-guard@turn-guard-local 是否已安装并启用。
-2. 未安装时，从 F:\Harness\codex 的本地 marketplace 安装。
+1. 检查 codex-turn-guard@agent-turn-guard 是否已安装并启用。
+2. 未安装时，从 yolopunk/agent-turn-guard 的公开 marketplace 安装。
 3. 打开并检查现有 Turn Guard 配置，保留所有不相关规则。
 4. 将规则配置为：
    - 80 轮：提醒“已完成 {turns} 轮，请整理当前进度。”
