@@ -5,9 +5,9 @@ DeepSeek Harness plugins are Cordis modules with an `apply(ctx, config)` export.
 Add the adapter to a Cordis composition:
 
 ```yaml
-- name: "F:/path/to/codex-turn-guard/adapters/deepseek-harness/turn-guard.ts"
+- name: "F:/path/to/turn-guard/adapters/deepseek-harness/turn-guard.ts"
   config:
-    turnGuardRoot: "F:/path/to/codex-turn-guard"
+    turnGuardRoot: "F:/path/to/turn-guard"
     configPath: "C:/Users/me/AppData/Local/TurnGuard/config.json"
     capabilities: ["notify"]
 ```

@@ -59,16 +59,16 @@ python .\hooks\run.py model-guard set --threshold 80 --enabled true --prompt "�
 
 ```powershell
 $env:TURN_GUARD_HOME = "$env:LOCALAPPDATA\TurnGuard"
-python F:\Harness\codex\codex-turn-guard\turn_guard.py init
-python F:\Harness\codex\codex-turn-guard\turn_guard.py rule set default --threshold 95 --action notify --message "已完成 {turns} 轮"
+python F:\Harness\codex\turn-guard\turn_guard.py init
+python F:\Harness\codex\turn-guard\turn_guard.py rule set default --threshold 95 --action notify --message "已完成 {turns} 轮"
 ```
 
 在 DeepSeek Harness 使用的 `cordis.yml` 或 profile overlay 中加入：
 
 ```yaml
-- name: "F:/Harness/codex/codex-turn-guard/adapters/deepseek-harness/turn-guard.ts"
+- name: "F:/Harness/codex/turn-guard/adapters/deepseek-harness/turn-guard.ts"
   config:
-    turnGuardRoot: "F:/Harness/codex/codex-turn-guard"
+    turnGuardRoot: "F:/Harness/codex/turn-guard"
     python: "python"
     configPath: "C:/Users/你的用户名/AppData/Local/TurnGuard/config.json"
     capabilities: ["notify"]
@@ -82,7 +82,7 @@ python F:\Harness\codex\codex-turn-guard\turn_guard.py rule set default --thresh
 
 ```powershell
 $env:TURN_GUARD_HOME = "$env:LOCALAPPDATA\TurnGuard"
-python F:\Harness\codex\codex-turn-guard\turn_guard.py init
+python F:\Harness\codex\turn-guard\turn_guard.py init
 ```
 
 Agent 每完成一个用户请求，就调用一次 bridge：
@@ -97,7 +97,7 @@ $event = @{
   cwd = (Get-Location).Path
 } | ConvertTo-Json -Compress
 
-$event | python F:\Harness\codex\codex-turn-guard\turn_guard.py event
+$event | python F:\Harness\codex\turn-guard\turn_guard.py event
 ```
 
 bridge 返回 JSON：
@@ -149,11 +149,11 @@ Agent 应把 `systemMessage` 显示在自己的 UI 或事件流中。返回 `dec
 ### DeepSeek Harness 一键配置
 
 ```text
-请把 F:\Harness\codex\codex-turn-guard 接入本机 DeepSeek Harness。
+请把 F:\Harness\codex\turn-guard 接入本机 DeepSeek Harness。
 
 1. 找到当前 Harness profile 使用的 cordis.yml 或 overlay。
 2. 加入 adapters/deepseek-harness/turn-guard.ts，使用绝对路径：
-   turnGuardRoot = F:/Harness/codex/codex-turn-guard
+   turnGuardRoot = F:/Harness/codex/turn-guard
    configPath = <共享 Turn Guard 配置文件的绝对路径>
    capabilities = ["notify"]
 3. 初始化共享配置，并把默认规则改成每 95 轮 notify。
@@ -169,7 +169,7 @@ Agent 应把 `systemMessage` 显示在自己的 UI 或事件流中。返回 `dec
 请把 Turn Guard 接到当前 Agent 的生命周期。
 
 1. 在“一个用户请求完成”事件中调用：
-   <python> <codex-turn-guard>/turn_guard.py --config <config.json> event
+   <python> <turn-guard>/turn_guard.py --config <config.json> event
 2. 通过 stdin 发送：
    provider、event_type=turn_completed、session_id、turn_id、capabilities、cwd。
 3. session_id 和 turn_id 必须稳定，同一轮不能重复计数。
