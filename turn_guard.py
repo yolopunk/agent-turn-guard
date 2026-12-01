@@ -179,6 +179,49 @@ def upsert_session(db, event, key, session_id, transcript):
          event.get("model"), time.time()))
 
 
+def transcript_model_request_count(transcript):
+    """Count durable model attempts already present when a hook starts mid-session."""
+    if not isinstance(transcript, str) or not transcript:
+        return 0
+    count = 0
+    try:
+        with open(transcript, encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(record, dict) and record.get("type") == "token_usage_record":
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
+def seed_model_requests_from_transcript(db, key, event):
+    """Seed a newly observed session before counting the current request.
+
+    Hooks may be installed or trusted after a long-running session has already
+    made model requests. Starting from zero in that case makes an 80-request
+    guard miss a provider limit of 100. The current request is still passed to
+    ``increment_model_requests`` and can overcount by one when the transcript
+    commit already contains it; an early maintenance window is preferable to
+    crossing the provider limit because the baseline was absent.
+    """
+    if db.execute(
+            "SELECT 1 FROM model_requests WHERE session_key=?", (key,)
+    ).fetchone():
+        return
+    baseline = transcript_model_request_count(event.get("transcript_path"))
+    if baseline:
+        db.execute("""INSERT INTO model_requests
+            (session_key, model_requests, last_turn_id, updated)
+            VALUES (?, ?, ?, ?)""",
+            (key, baseline, event["turn_id"], time.time()))
+
+
 def increment_model_requests(db, key, event):
     turn_id = event["turn_id"]
     request_id = event.get("request_id")
@@ -489,6 +532,7 @@ def handle_event(config, event, dispatch):
                 output = warning("PostModelRequest 缺少 turn_id，已跳过模型请求计数。")
             else:
                 upsert_session(db, event, key, session_id, transcript)
+                seed_model_requests_from_transcript(db, key, event)
                 increment_model_requests(db, key, event)
         elif kind == "tool_completed":
             turn_id = event.get("turn_id")

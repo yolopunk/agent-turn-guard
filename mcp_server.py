@@ -17,7 +17,7 @@ from settings import DEFAULT_CONFIG, default_config_path, normalize_config, writ
 from turn_guard import status
 
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 RESOURCE_URI = "ui://turn-guard/settings.html"
 RESOURCE_MIME_TYPE = "text/html;profile=mcp-app"
 MAX_MESSAGE_BYTES = 256 * 1024

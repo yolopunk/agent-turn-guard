@@ -129,6 +129,18 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0]["rule_id"], "model-turn-guard")
         self.assertEqual(jobs[0]["state"], "awaiting_summary")
+
+    def test_first_model_request_seeds_count_from_existing_transcript(self):
+        self.config["modelTurnGuard"] = {"enabled": True, "threshold": 5}
+        with Path(self.transcript).open("w", encoding="utf-8") as stream:
+            for index in range(4):
+                stream.write(json.dumps({"type": "token_usage_record", "index": index}) + "\n")
+
+        self.emit(1, "PostModelRequest", request_id="request-current", attempt_number=1)
+        self.assertEqual(self.rows("model_requests")[0]["model_requests"], 5)
+        output = self.emit(1, "PostToolUse", tool_name="exec_command")
+        self.assertEqual(output["decision"], "block")
+        self.assertIn("第 5 个模型请求", output["reason"])
         self.assertEqual(self.emit(1, "PostToolUse", tool_name="exec_command"), {})
         self.assertEqual(len(self.rows("jobs")), 1)
 

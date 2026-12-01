@@ -199,7 +199,7 @@ Turn Guard 统计的是一个用户请求完成后产生的 Stop 边界。一个
 
 模型服务提示的“当前会话模型已回复 100 轮”统计的是模型采样次数。它与普通规则的 95 轮不是同一个指标。`modelTurnGuard` 通过 `PostModelRequest` 单独记录模型请求，并在阈值后的第一个 `PostToolUse` 或 `Stop` 启动 handoff。
 
-`status` 中的 `modelRequests` 是该会话已观察到的模型请求次数。`modelTurnGuard.threshold` 应低于服务端限制，默认建议设为 80。
+`status` 中的 `modelRequests` 是该会话已观察到的模型请求次数。若插件升级后才第一次看到一条长会话，Turn Guard 会从该会话 transcript 中的 `token_usage_record` 回填基线，再从当前请求继续计数，避免中途启用 hook 后从零计算。`modelTurnGuard.threshold` 应低于服务端限制，默认建议设为 80。
 
 ## 规则怎么配
 
@@ -344,7 +344,7 @@ python .\turn_guard.py init
 
 **Turn Guard 状态里没有当前会话**
 
-确认 hooks 已启用并信任。0.5.x 新增 `PostModelRequest` 和 `PostToolUse`，升级后需要重新审阅并信任。插件 hooks 使用 `${PLUGIN_ROOT}` 定位脚本，Codex 会把它展开为已安装插件目录。
+确认 hooks 已启用并信任。升级后如果 hook 定义变化，需要重新审阅并信任。插件 hooks 使用 `${PLUGIN_ROOT}` 定位脚本，Codex 会把它展开为已安装插件目录。中途启用模型请求保护时，第一次完成的新请求会先回填 transcript 里的历史模型请求，避免从零开始。
 
 **修改规则后没有立即触发**
 
@@ -356,7 +356,7 @@ python .\turn_guard.py init
 - 通用生命周期：`turn_completed`、`prompt_submitted`、`interrupted`、`compaction_completed`
 - 状态存储：`turns.sqlite3`
 - 设置面板：Codex MCP App，入口为 `turn_guard_open_settings`
-- DeepSeek Harness：Cordis `session/event` 中的 `turn/end`
+- DeepSeek Harness：Cordis `session/event` 中的 `assistant/message`、`tool/result` 和 `turn/end`
 
 相关文档：
 
