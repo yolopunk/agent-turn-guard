@@ -120,7 +120,7 @@
     draft = clone(value.config);
     savedJson = JSON.stringify(draft);
     connected = true;
-    $("version").textContent = value.version || "0.6.2";
+    $("version").textContent = value.version || "0.6.3";
     $("config-path").textContent = value.configPath || "未提供";
     $("data-path").textContent = value.status && value.status.dataDir || value.config.dataDir || "使用 Codex 默认数据目录";
     $("codex-command").textContent = Array.isArray(value.config.codexCommand) ? value.config.codexCommand.join(" ") : "codex";
@@ -497,7 +497,7 @@
     try {
       await rpc("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "codex-turn-guard-settings", version: "0.6.2" },
+        appInfo: { name: "codex-turn-guard-settings", version: "0.6.3" },
         appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
       });
       send({ method: "ui/notifications/initialized", params: {} });

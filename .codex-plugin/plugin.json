@@ -1,6 +1,6 @@
 {
   "name": "codex-turn-guard",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Count completed conversation turns and run user-configured threshold actions.",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",

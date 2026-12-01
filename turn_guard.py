@@ -583,15 +583,17 @@ def handle_event(config, event, dispatch):
             if not isinstance(turn_id, str) or not turn_id:
                 output = warning("事件缺少 turn_id，已跳过，避免重复计数。")
             elif job and job["state"] in ("awaiting_summary", "awaiting_prompt") and job["turn_id"] == turn_id:
-                if event.get("stop_hook_active"):
-                    message = event.get("last_assistant_message") or ""
-                    if job["state"] == "awaiting_prompt":
-                        if f"<turn-guard-done:{job['id']}/>" in message:
+                message = event.get("last_assistant_message") or ""
+                if job["state"] == "awaiting_prompt":
+                    done = f"<turn-guard-done:{job['id']}/>" in message
+                    if event.get("stop_hook_active") or done:
+                        if done:
                             update_job(db, job["id"], "prompt_reported", summary=message)
                         else:
                             update_job(db, job["id"], "failed", error="Prompt completion marker was not returned")
-                    else:
-                        summary = extract_summary(message, job["id"])
+                else:
+                    summary = extract_summary(message, job["id"])
+                    if event.get("stop_hook_active") or summary:
                         if summary:
                             if job["action"] == "handoff":
                                 receipt = (extract_receipt(message, job["id"])

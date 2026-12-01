@@ -225,6 +225,17 @@ class TurnGuardTests(unittest.TestCase):
         self.assertEqual(self.dispatched, [job["id"]])
         self.assertEqual(self.rows("sessions")[0]["turns"], 1)
 
+    def test_summary_is_accepted_without_stop_hook_active(self):
+        job, _ = self.make_job("handoff")
+        new_thread_id = str(uuid.uuid4())
+        message = self.summary_message(
+            job["id"], {"status": "created", "threadId": new_thread_id})
+        continuation = self.emit(
+            stop_hook_active=False, last_assistant_message=message)
+        self.assertIs(continuation["continue"], False)
+        self.assertEqual(self.rows("jobs")[0]["state"], "pending")
+        self.assertEqual(self.dispatched, [job["id"]])
+
     def test_portable_handoff_returns_structured_job(self):
         self.config.update(threshold=1, action="handoff")
         event = {
