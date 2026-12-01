@@ -52,7 +52,10 @@ class RuleTests(unittest.TestCase):
         return guard.handle_event(self.config, self.event(turn, kind, **fields), self.dispatched.append)
 
     def rows(self, table="jobs"):
-        self.assertIn(table, ("sessions", "turns", "model_requests", "jobs", "jobs_legacy_v1"))
+        self.assertIn(table, (
+            "sessions", "turns", "model_requests", "model_request_baselines",
+            "jobs", "jobs_legacy_v1",
+        ))
         with closing(guard.connect(self.config)) as db:
             return [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid")]
 
@@ -130,7 +133,7 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(jobs[0]["rule_id"], "model-turn-guard")
         self.assertEqual(jobs[0]["state"], "awaiting_summary")
 
-    def test_first_model_request_seeds_count_from_existing_transcript(self):
+    def test_first_model_request_reconciles_existing_transcript(self):
         self.config["modelTurnGuard"] = {"enabled": True, "threshold": 5}
         with Path(self.transcript).open("w", encoding="utf-8") as stream:
             for index in range(4):
@@ -138,10 +141,30 @@ class RuleTests(unittest.TestCase):
 
         self.emit(1, "PostModelRequest", request_id="request-current", attempt_number=1)
         self.assertEqual(self.rows("model_requests")[0]["model_requests"], 5)
+        self.assertEqual(self.rows("model_request_baselines")[0]["transcript_requests"], 4)
         output = self.emit(1, "PostToolUse", tool_name="exec_command")
         self.assertEqual(output["decision"], "block")
         self.assertIn("第 5 个模型请求", output["reason"])
-        self.assertEqual(self.emit(1, "PostToolUse", tool_name="exec_command"), {})
+
+    def test_existing_hook_count_is_reconciled_after_upgrade(self):
+        self.config["modelTurnGuard"] = {"enabled": True, "threshold": 5}
+        with Path(self.transcript).open("w", encoding="utf-8") as stream:
+            for index in range(6):
+                stream.write(json.dumps({"type": "token_usage_record", "index": index}) + "\n")
+        key = guard.identity(self.event(2, "PostModelRequest", request_id="request-new"))[0]
+        with closing(guard.connect(self.config)) as db:
+            db.execute("""INSERT INTO model_requests
+                (session_key, model_requests, last_turn_id, updated)
+                VALUES (?, 3, 'old-turn', 0)""", (key,))
+        output = self.emit(2, "PostModelRequest", request_id="request-new", attempt_number=1)
+        self.assertEqual(output, {})
+        with closing(guard.connect(self.config)) as db:
+            count = db.execute(
+                "SELECT model_requests FROM model_requests WHERE session_key=?", (key,)
+            ).fetchone()[0]
+        self.assertEqual(count, 7)
+        output = self.emit(1, "PostToolUse", tool_name="exec_command")
+        self.assertEqual(output["decision"], "block")
         self.assertEqual(len(self.rows("jobs")), 1)
 
     def test_model_request_guard_falls_back_to_stop(self):

@@ -69,6 +69,11 @@ def connect(config):
             updated REAL NOT NULL,
             PRIMARY KEY (session_key, request_key)
         );
+        CREATE TABLE IF NOT EXISTS model_request_baselines (
+            session_key TEXT PRIMARY KEY,
+            transcript_requests INTEGER NOT NULL,
+            updated REAL NOT NULL
+        );
     """)
     # Replace the old single-rule unique constraint, preserving the original
     # table as a backup. Serialize this check with other hook processes.
@@ -200,26 +205,39 @@ def transcript_model_request_count(transcript):
     return count
 
 
-def seed_model_requests_from_transcript(db, key, event):
-    """Seed a newly observed session before counting the current request.
+def reconcile_model_requests_from_transcript(db, key, event):
+    """Reconcile counts once when hooks first observe a session.
 
     Hooks may be installed or trusted after a long-running session has already
     made model requests. Starting from zero in that case makes an 80-request
-    guard miss a provider limit of 100. The current request is still passed to
-    ``increment_model_requests`` and can overcount by one when the transcript
-    commit already contains it; an early maintenance window is preferable to
-    crossing the provider limit because the baseline was absent.
+    guard miss a provider limit of 100. Reconcile one time from the durable
+    transcript, then let PostModelRequest events advance the counter normally.
+    The current request is still passed to ``increment_model_requests`` and can
+    overcount by one when the transcript commit already contains it; an early
+    maintenance window is preferable to crossing the provider limit.
     """
     if db.execute(
-            "SELECT 1 FROM model_requests WHERE session_key=?", (key,)
+            "SELECT 1 FROM model_request_baselines WHERE session_key=?", (key,)
     ).fetchone():
         return
     baseline = transcript_model_request_count(event.get("transcript_path"))
-    if baseline:
+    if not baseline:
+        return
+    current = db.execute(
+        "SELECT model_requests FROM model_requests WHERE session_key=?", (key,)
+    ).fetchone()
+    if current:
+        db.execute("""UPDATE model_requests
+            SET model_requests=MAX(model_requests, ?), updated=?
+            WHERE session_key=?""", (baseline, time.time(), key))
+    else:
         db.execute("""INSERT INTO model_requests
             (session_key, model_requests, last_turn_id, updated)
             VALUES (?, ?, ?, ?)""",
             (key, baseline, event["turn_id"], time.time()))
+    db.execute("""INSERT INTO model_request_baselines
+        (session_key, transcript_requests, updated) VALUES (?, ?, ?)""",
+        (key, baseline, time.time()))
 
 
 def increment_model_requests(db, key, event):
@@ -532,7 +550,7 @@ def handle_event(config, event, dispatch):
                 output = warning("PostModelRequest 缺少 turn_id，已跳过模型请求计数。")
             else:
                 upsert_session(db, event, key, session_id, transcript)
-                seed_model_requests_from_transcript(db, key, event)
+                reconcile_model_requests_from_transcript(db, key, event)
                 increment_model_requests(db, key, event)
         elif kind == "tool_completed":
             turn_id = event.get("turn_id")
@@ -542,6 +560,7 @@ def handle_event(config, event, dispatch):
                 output = warning("PostToolUse 缺少 turn_id，已跳过模型请求保护。")
             else:
                 upsert_session(db, event, key, session_id, transcript)
+                reconcile_model_requests_from_transcript(db, key, event)
                 if not job and enqueue_model_guard(db, key, turn_id, config):
                     output, job_to_start = start_queued_job(
                         db, key, turn_id, event["provider"])
@@ -596,6 +615,7 @@ def handle_event(config, event, dispatch):
                             output = warning("摘要缺少标记。可在 status 中查看原因。")
             else:
                 upsert_session(db, event, key, session_id, transcript)
+                reconcile_model_requests_from_transcript(db, key, event)
                 inserted = db.execute("INSERT OR IGNORE INTO turns VALUES (?, ?)", (key, turn_id)).rowcount
                 if inserted:
                     db.execute("UPDATE sessions SET turns = turns + 1 WHERE key = ?", (key,))
