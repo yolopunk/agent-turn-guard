@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -36,6 +37,7 @@ def create_jobs_table(db):
         threshold_turn INTEGER NOT NULL, action TEXT NOT NULL,
         state TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
         summary TEXT, new_thread_id TEXT, receipt TEXT, error TEXT,
+        handoff_context TEXT,
         UNIQUE (session_key, rule_id, threshold_turn)
     )""")
 
@@ -94,6 +96,9 @@ def connect(config):
                 names = [r["name"] for r in db.execute("PRAGMA table_info(jobs)")]
                 db.execute("INSERT INTO jobs (" + ",".join(names) + ") VALUES (" +
                            ",".join("?" for _ in names) + ")", [values.get(name) for name in names])
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        if "handoff_context" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN handoff_context TEXT")
         db.execute("COMMIT")
     except BaseException:
         if db.in_transaction:
@@ -304,7 +309,167 @@ def warning(text):
     return {"systemMessage": "[Turn Guard] " + text}
 
 
-def summary_prompt(job_id, count, rule=None, trigger_label="完成轮次"):
+SUMMARY_PATTERN = re.compile(
+    r"<turn-guard-summary:([^>]+)>\s*(.*?)\s*</turn-guard-summary:\1>",
+    re.DOTALL,
+)
+
+
+def latest_active_goal(transcript, thread_id):
+    """Return the last active structured goal captured before handoff.
+
+    A newer non-active or cleared goal closes the snapshot. Malformed goal
+    records fail closed so an older active record cannot be resurrected.
+    """
+    if not transcript or not thread_id:
+        return None
+    goal = None
+    try:
+        with open(transcript, encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    if "thread_goal_" in line:
+                        goal = None
+                    continue
+                if not isinstance(record, dict):
+                    if "thread_goal_" in line:
+                        goal = None
+                    continue
+                if record.get("type") != "event_msg":
+                    continue
+                payload = record.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                event_type = payload.get("type")
+                if event_type == "thread_goal_cleared":
+                    if payload.get("threadId") == thread_id:
+                        goal = None
+                    continue
+                if event_type != "thread_goal_updated" or payload.get("threadId") != thread_id:
+                    continue
+                updated = payload.get("goal")
+                if not isinstance(updated, dict) or updated.get("threadId") != thread_id:
+                    goal = None
+                    continue
+                if (updated.get("status") != "active"
+                        or not isinstance(updated.get("objective"), str)
+                        or not updated["objective"].strip()):
+                    goal = None
+                    continue
+                token_budget = updated.get("tokenBudget")
+                tokens_used = updated.get("tokensUsed", 0)
+                remaining = None
+                if (type(token_budget) is int and token_budget >= 0
+                        and type(tokens_used) is int and tokens_used >= 0):
+                    remaining = max(0, token_budget - tokens_used)
+                goal = {
+                    "objective": updated["objective"],
+                    "remainingTokens": remaining,
+                }
+    except OSError:
+        return None
+    return goal
+
+
+def latest_handoff_summary(transcript):
+    """Return the latest summary carried by an actual handoff thread creation.
+
+    A finished assistant message is a fallback. The prior ``create_thread``
+    prompt is preferred because it is the payload the receiving thread saw.
+    Only response items are inspected, so tool output cannot inject a summary.
+    """
+    if not transcript:
+        return None
+    latest_message = None
+    latest_prompt = None
+    try:
+        with open(transcript, encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "response_item":
+                    continue
+                payload = record.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("type") == "function_call" and payload.get("name") == "create_thread":
+                    try:
+                        arguments = json.loads(payload.get("arguments") or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    prompt = arguments.get("prompt") if isinstance(arguments, dict) else None
+                    if (isinstance(prompt, str) and prompt.strip()
+                            and ("<!-- turn-guard-handoff:" in prompt
+                                 or "用户原目标" in prompt)):
+                        latest_prompt = prompt.strip()
+                    continue
+                if payload.get("type") != "message" or payload.get("role") != "assistant":
+                    continue
+                texts = [
+                    item.get("text") for item in payload.get("content", [])
+                    if isinstance(item, dict) and item.get("type") == "output_text"
+                ]
+                for text in texts:
+                    if not isinstance(text, str):
+                        continue
+                    matches = SUMMARY_PATTERN.findall(text)
+                    if matches:
+                        candidate = matches[-1][1].strip()
+                        if candidate and candidate != "摘要":
+                            latest_message = candidate
+    except OSError:
+        return None
+    return latest_prompt or latest_message
+
+
+def handoff_context(transcript, thread_id):
+    result = {}
+    goal = latest_active_goal(transcript, thread_id)
+    if goal:
+        result["goal"] = goal
+    prior_summary = latest_handoff_summary(transcript)
+    if prior_summary:
+        result["priorSummary"] = prior_summary
+    return result
+
+
+def goal_continuation_instructions(job_id, context):
+    parts = []
+    goal = (context or {}).get("goal")
+    if goal:
+        encoded = json.dumps(goal, ensure_ascii=False, separators=(",", ":"))
+        parts.append(
+            "触发时存在 active goal。新聊天 prompt 必须保留以下原文标记和 JSON，"
+            "不得只改写成普通背景说明：\n"
+            f"<turn-guard-goal:{job_id}>\n{encoded}\n</turn-guard-goal:{job_id}>\n"
+            "新聊天在任何业务、仓库或文件工具之前，必须先调用 get_goal。"
+            "若没有相同 objective 的 active goal，立即调用 create_goal，"
+            "使用上面 JSON 的 objective；remainingTokens 不为 null 时作为 token_budget。"
+            "确认 goal 已为 active 后再读取交接摘要并继续。"
+            "若 goal 创建失败或预算已耗尽，立即停止，不得开始业务工作。"
+        )
+    prior_summary = (context or {}).get("priorSummary")
+    if prior_summary:
+        parts.append(
+            "上一次会话的完整交接摘要如下。新聊天 prompt 必须明确标为"
+            "“上一份交接摘要”，保留原文供追溯，并以本次最新摘要为优先事实：\n"
+            "<turn-guard-prior-summary>\n"
+            f"{prior_summary}\n"
+            "</turn-guard-prior-summary>"
+        )
+    return "\n".join(parts)
+
+
+def handoff_marker(job_id):
+    return f"<!-- turn-guard-handoff:{job_id} -->"
+
+
+def summary_prompt(job_id, count, rule=None, trigger_label="完成轮次",
+                   handoff=None):
     rule = rule or {"action": "handoff"}
     summary_instructions = (
         f"用户配置的会话维护已在第 {count} 个{trigger_label}触发。现在生成交接摘要。"
@@ -318,6 +483,8 @@ def summary_prompt(job_id, count, rule=None, trigger_label="完成轮次"):
     if rule["action"] == "checkpoint":
         return (summary_instructions + "\n只输出摘要，不调用工具、不新建聊天、不修改业务文件。\n"
                 f"<turn-guard-summary:{job_id}>\n摘要\n</turn-guard-summary:{job_id}>")
+    continuation = goal_continuation_instructions(job_id, handoff)
+    continuation = ("\n" + continuation + "\n") if continuation else ""
     return summary_instructions + (
         f"用户配置的会话维护已在第 {count} 个{trigger_label}触发。现在只生成交接摘要，"
         "随后按下述步骤新建聊天，不继续修改业务文件。摘要需包含：用户的原始目标和最新要求、已确认的约束、"
@@ -327,7 +494,9 @@ def summary_prompt(job_id, count, rule=None, trigger_label="完成轮次"):
         "把完整摘要作为新聊天的 prompt。先使用 list_projects 选择与当前工作目录相符的项目；"
         "没有匹配项目时使用 projectless，并在 prompt 中写明原工作目录的绝对路径，"
         "要求核实访问权限后仅在该目录继续原任务。不要选择其他项目或新建 worktree。"
+        f"新聊天 prompt 的第一行必须原样包含 {handoff_marker(job_id)}。"
         "新聊天的 prompt 应要求：先读相关文件，继续明确未完成的工作；已完成则确认并等待用户。"
+        f"{continuation}"
         "新会话创建成功后，当前旧会话必须立即结束，不要继续原目标或启动后续自动工作。"
         "如果当前旧会话存在 active goal，先把该 goal 标为 paused，不要标成 blocked 或 complete；"
         "随后立即结束，不要执行其他工具。"
@@ -487,7 +656,8 @@ def enqueue_due_rules(db, key, turn_id, count, config, capabilities=None):
     return messages, unsupported
 
 
-def start_queued_job(db, key, turn_id, provider="codex"):
+def start_queued_job(db, key, turn_id, provider="codex", transcript=None,
+                     thread_id=None):
     job = db.execute("SELECT * FROM jobs WHERE session_key=? AND state='queued' "
                      "ORDER BY created, rowid LIMIT 1", (key,)).fetchone()
     if not job:
@@ -496,15 +666,24 @@ def start_queued_job(db, key, turn_id, provider="codex"):
     action = job["action"]
     state = ("awaiting_summary" if action in ("checkpoint", "handoff") else
              "awaiting_prompt" if action == "prompt" else "pending")
-    db.execute("UPDATE jobs SET state=?, turn_id=?, updated=? WHERE id=?",
-               (state, turn_id, time.time(), job["id"]))
+    context = None
+    if provider == "codex" and action == "handoff":
+        context = handoff_context(transcript, thread_id or key)
+    db.execute(
+        "UPDATE jobs SET state=?, turn_id=?, handoff_context=?, updated=? WHERE id=?",
+        (state, turn_id, json.dumps(context, ensure_ascii=False) if context else None,
+         time.time(), job["id"]),
+    )
     if state == "awaiting_summary":
         prompt = (summary_prompt if provider == "codex" else portable_summary_prompt)
-        if provider == "codex" and job["rule_id"] == "model-turn-guard":
-            reason = prompt(
-                job["id"], job["threshold_turn"], rule, trigger_label="模型请求")
-        else:
+        if provider != "codex":
             reason = prompt(job["id"], job["threshold_turn"], rule)
+        elif job["rule_id"] == "model-turn-guard":
+            reason = prompt(
+                job["id"], job["threshold_turn"], rule, trigger_label="模型请求",
+                handoff=context)
+        else:
+            reason = prompt(job["id"], job["threshold_turn"], rule, handoff=context)
         output = {"decision": "block", "reason": reason}
         # Portable hosts need the structured job identity so they can perform
         # the requested action through their native lifecycle APIs and then
@@ -563,7 +742,8 @@ def handle_event(config, event, dispatch):
                 reconcile_model_requests_from_transcript(db, key, event)
                 if not job and enqueue_model_guard(db, key, turn_id, config):
                     output, job_to_start = start_queued_job(
-                        db, key, turn_id, event["provider"])
+                        db, key, turn_id, event["provider"], transcript,
+                        event.get("thread_id") or session_id)
         elif kind == "prompt_submitted":
             if job:
                 output = {"decision": "block", "reason": (
@@ -636,7 +816,8 @@ def handle_event(config, event, dispatch):
                 # to start our own. Keep due work queued for a later normal Stop.
                 if not job and not event.get("stop_hook_active"):
                     output, job_to_start = start_queued_job(
-                        db, key, turn_id, event["provider"])
+                        db, key, turn_id, event["provider"], transcript,
+                        event.get("thread_id") or session_id)
                 if messages:
                     notice = warning("；".join(messages))["systemMessage"]
                     output["systemMessage"] = output.get("systemMessage", "") + notice
@@ -698,14 +879,92 @@ def wait_until_idle(rpc, thread_id, timeout=120):
     raise TimeoutError("Thread did not become idle within 120 seconds")
 
 
+def sync_handoff_goal(config, thread_id, goal, rpc_factory=CodexRpc,
+                      expected_marker=None, created_after=None):
+    """Create or reactivate the inherited goal through the official RPC."""
+    if not isinstance(goal, dict) or not isinstance(goal.get("objective"), str):
+        return {"status": "not_applicable"}
+    remaining = goal.get("remainingTokens")
+    if remaining == 0:
+        return {"status": "budget_exhausted"}
+    with rpc_factory(config["codexCommand"], socket_path=config.get("socketPath")) as rpc:
+        target = rpc.request(
+            "thread/read", {"threadId": thread_id, "includeTurns": False}
+        )["thread"]
+        if (target.get("id") != thread_id
+                or target.get("parentThreadId") is not None
+                or target.get("attachedToThreadId") is not None
+                or target.get("threadSource") != "agent_created_thread"):
+            return {
+                "status": "identity_mismatch",
+                "reason": "Receipt does not identify an agent-created root thread",
+            }
+        if (created_after is not None
+                and (not isinstance(target.get("createdAt"), int)
+                     or target["createdAt"] < int(created_after) - 5)):
+            return {
+                "status": "identity_mismatch",
+                "reason": "Thread predates the handoff job",
+            }
+        if expected_marker and expected_marker not in (target.get("preview") or ""):
+            return {
+                "status": "identity_mismatch",
+                "reason": "Thread prompt does not contain the handoff job marker",
+            }
+        existing = rpc.request("thread/goal/get", {"threadId": thread_id}).get("goal")
+        if existing:
+            if existing.get("objective") != goal["objective"]:
+                return {
+                    "status": "conflict",
+                    "reason": "New thread already has a different goal",
+                }
+            if existing.get("status") == "active":
+                return {"status": "already_synced"}
+        params = {
+            "threadId": thread_id,
+            "objective": goal["objective"],
+            "status": "active",
+            "origin": "automatic",
+        }
+        if remaining is not None:
+            params["tokenBudget"] = remaining
+        synced = rpc.request("thread/goal/set", params)["goal"]
+        if synced.get("status") != "active":
+            return {
+                "status": "failed",
+                "reason": "thread/goal/set did not return an active goal",
+                "goalStatus": synced.get("status"),
+            }
+        return {
+            "status": "synced",
+            "goalStatus": synced.get("status"),
+            "tokenBudget": synced.get("tokenBudget"),
+        }
+
+
 def save_handoff(config, job, summary, session=None):
     folder = Path(config["dataDir"]) / "handoffs"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{job['id']}.md"
     source = session["session_id"] if session is not None else job["session_key"]
     receipt = job["receipt"] or "{}"
+    context = json.loads(job["handoff_context"] or "{}")
+    goal = context.get("goal")
+    prior_summary = context.get("priorSummary")
+    goal_section = ""
+    if goal:
+        goal_section = (
+            "\n## Goal 续接\n\n```json\n"
+            + json.dumps(goal, ensure_ascii=False, indent=2)
+            + "\n```\n"
+        )
+    prior_section = ""
+    if prior_summary:
+        prior_section = "\n## 上一次会话交接摘要\n\n" + prior_summary + "\n"
     path.write_text(f"# Agent 会话交接\n\n完成轮次：{job['threshold_turn']}\n"
-                    f"\n来源会话：{source}\n\n{summary}\n"
+                    f"\n来源会话：{source}\n"
+                    f"{goal_section}{prior_section}"
+                    f"\n## 本次会话交接摘要\n\n{summary}\n"
                     f"\n## 新聊天工具回执（模型报告）\n\n```json\n{receipt}\n```\n", encoding="utf-8")
     return path
 
@@ -722,16 +981,42 @@ def run_job(config, job_id, rpc_factory=CodexRpc):
         job = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         session = db.execute("SELECT * FROM sessions WHERE key = ?", (job["session_key"],)).fetchone()
         if job["action"] in ("checkpoint", "handoff"):
-            save_handoff(config, job, job["summary"], session)
             receipt = json.loads(job["receipt"])
             if job["action"] == "checkpoint":
+                save_handoff(config, job, job["summary"], session)
                 update_job(db, job_id, "succeeded")
             elif receipt["status"] in ("created", "queued"):
                 # This is the assistant's tool receipt, not independent RPC verification.
                 new_id = (receipt.get("threadId") or receipt.get("clientThreadId")
                           or receipt.get("sessionId") or receipt.get("clientSessionId"))
-                update_job(db, job_id, "handoff_reported", new_thread_id=new_id)
+                context = json.loads(job["handoff_context"] or "{}")
+                goal = context.get("goal")
+                if receipt.get("threadId") and goal:
+                    try:
+                        receipt["goalSync"] = sync_handoff_goal(
+                            config, receipt["threadId"], goal, rpc_factory=rpc_factory,
+                            expected_marker=handoff_marker(job_id),
+                            created_after=job["created"])
+                    except Exception as exc:
+                        receipt["goalSync"] = {
+                            "status": "failed",
+                            "reason": str(exc),
+                        }
+                elif goal:
+                    receipt["goalSync"] = {
+                        "status": "deferred",
+                        "reason": "create_thread did not return a ready threadId",
+                    }
+                encoded_receipt = json.dumps(receipt, ensure_ascii=False)
+                job = dict(job)
+                job["receipt"] = encoded_receipt
+                save_handoff(config, job, job["summary"], session)
+                update_job(
+                    db, job_id, "handoff_reported", new_thread_id=new_id,
+                    receipt=encoded_receipt,
+                )
             else:
+                save_handoff(config, job, job["summary"], session)
                 update_job(db, job_id, "checkpoint_only", error=receipt.get("reason", "Tool unavailable"))
             return
         with rpc_factory(config["codexCommand"], socket_path=config.get("socketPath")) as rpc:

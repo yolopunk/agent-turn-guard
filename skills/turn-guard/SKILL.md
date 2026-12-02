@@ -33,7 +33,7 @@ Rules support `id`, `enabled`, positive integer `threshold`, boolean `repeat`, a
 
 - `notify`: UI/event-stream reminder, optional `message` with `{turns}`. Does not start a model continuation.
 - `checkpoint`: request and save a Markdown progress summary. Optional `prompt` adds summary requirements.
-- `handoff`: request a summary and let the current agent use an available desktop `create_thread` tool. The user selecting this action authorizes that configured workflow. Do not create unrelated work, use fork, or start another runtime. Missing tools fall back to a saved summary. A model receipt is reported, not independent proof of creation.
+- `handoff`: request a summary and let the current agent use an available desktop `create_thread` tool. For Codex sessions with an active `/goal`, snapshot the structured goal, include it in the continuation prompt, and restore it on the new thread through App Server `thread/goal/set`; verify the goal before doing task work. The user selecting this action authorizes that configured workflow. Do not create unrelated work, use fork, or start another runtime. Missing tools fall back to a saved summary. A model receipt is reported, not independent proof of creation.
 - `compact`: existing App Server API; run `doctor` before recommending it. A desktop chat with `notLoaded` cannot be compacted through that server. The API has no atomic idle guard; disclose this limitation when selecting it.
 - `prompt`: one model continuation using a required nonempty `prompt`; current instructions and permissions still apply. This is not arbitrary shell execution.
 

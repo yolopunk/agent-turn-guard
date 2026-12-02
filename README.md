@@ -22,7 +22,7 @@ Turn Guard 按会话统计已完成的 Agent 轮次，并在指定轮次执行�
 | `prompt` | 支持 | 暂不支持 | 声明 capability 后由 Agent 处理 |
 | `compact` | 支持 Codex App Server | 暂不支持 | 由适配器实现 |
 
-Codex 的 `handoff` 在收到 `create_thread` 返回的 `created` 或 `queued` 回执后返回 `continue: false`，旧会话立即停止继续原目标。新会话创建失败时只保存摘要，旧会话保持原状态。
+Codex 的 `handoff` 在触发时从 transcript 固化当时仍为 `active` 的 `/goal` 目标，将 goal、上一份交接摘要和本次摘要传给新聊天，并在 `create_thread` 返回可用的 `threadId` 后通过 App Server 的 `thread/goal/set` 恢复同一 goal。新聊天会先确认 goal 已激活，再开始业务工具。收到 `created` 或 `queued` 回执后旧会话立即停止继续原目标；新会话创建失败时只保存摘要，旧会话保持原状态。
 
 ## Codex 快速开始
 
@@ -87,7 +87,7 @@ dsh plugin --profile <profile> add github:yolopunk/agent-turn-guard
 - `tool/result` → 安全续跑边界；达到模型请求阈值后在这里触发交接
 - `turn/end` → 一个已完成的用户轮次；触发普通 `threshold` 规则
 
-`handoff` 会先在同一 Workspace 新建会话，再从旧会话事件中提取确定性摘要，写入项目目录下的 `.turn-guard/handoffs/`，发送续接提示，并停止旧会话当前 turn。详细配置与失败降级见 [DeepSeek Harness adapter](adapters/deepseek-harness/README.md)。
+`handoff` 会先在同一 Workspace 新建会话，再从旧会话事件中提取确定性摘要，写入项目目录下的 `.turn-guard/handoffs/`，发送续接提示，并停止旧会话当前 turn。Codex 专属的结构化 `/goal` 同步由 transcript 和 App Server 处理；DeepSeek Harness 的 goal 生命周期取决于宿主能力。详细配置与失败降级见 [DeepSeek Harness adapter](adapters/deepseek-harness/README.md)。
 
 ## 其他 Agent 快速开始
 
