@@ -446,6 +446,24 @@ class TurnGuardTests(unittest.TestCase):
             stream.write('{"type":"event_msg","payload":{"type":"thread_goal_')
         self.assertIsNone(guard.latest_active_goal(self.transcript, self.session_id))
 
+    def test_prior_summary_reads_create_thread_delegation_input(self):
+        self.write_goal_events({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "name": "create_thread",
+                "output": (
+                    "<codex_delegation><source_thread_id>source</source_thread_id>"
+                    "<input>上一会话摘要：保留 E:\\workspace\\VideoFusion "
+                    "与 &lt;constraints&gt;。</input></codex_delegation>"
+                ),
+            },
+        })
+        summary = guard.latest_handoff_summary(self.transcript)
+        self.assertIn("E:\\workspace\\VideoFusion", summary)
+        self.assertIn("<constraints>", summary)
+        self.assertNotIn("<codex_delegation>", summary)
+
     def test_handoff_uses_event_thread_id_for_forked_session(self):
         thread_id = str(uuid.uuid4())
         self.write_goal_events({

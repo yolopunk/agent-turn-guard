@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
@@ -313,6 +314,7 @@ SUMMARY_PATTERN = re.compile(
     r"<turn-guard-summary:([^>]+)>\s*(.*?)\s*</turn-guard-summary:\1>",
     re.DOTALL,
 )
+DELEGATION_INPUT_PATTERN = re.compile(r"<input>\s*(.*?)\s*</input>", re.DOTALL)
 
 
 def latest_active_goal(transcript, thread_id):
@@ -406,6 +408,17 @@ def latest_handoff_summary(transcript):
                             and ("<!-- turn-guard-handoff:" in prompt
                                  or "用户原目标" in prompt)):
                         latest_prompt = prompt.strip()
+                    continue
+                if (payload.get("type") == "function_call_output"
+                        and payload.get("name") == "create_thread"):
+                    output = payload.get("output")
+                    if not isinstance(output, str) or "<codex_delegation>" not in output:
+                        continue
+                    match = DELEGATION_INPUT_PATTERN.search(output)
+                    if match:
+                        prompt = html.unescape(match.group(1)).strip()
+                        if prompt:
+                            latest_prompt = prompt
                     continue
                 if payload.get("type") != "message" or payload.get("role") != "assistant":
                     continue
