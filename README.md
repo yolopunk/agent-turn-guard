@@ -22,7 +22,7 @@ Turn Guard 按会话统计已完成的 Agent 轮次，并在指定轮次执行�
 | `prompt` | 支持 | 暂不支持 | 声明 capability 后由 Agent 处理 |
 | `compact` | 支持 Codex App Server | 暂不支持 | 由适配器实现 |
 
-Codex 的 `handoff` 在触发时从 transcript 固化当时仍为 `active` 的 `/goal` 目标，将 goal、上一份交接摘要和本次摘要传给新聊天，并在 `create_thread` 返回可用的 `threadId` 后通过 App Server 的 `thread/goal/set` 恢复同一 goal。新聊天会先确认 goal 已激活，再开始业务工具。收到 `created` 或 `queued` 回执后旧会话立即停止继续原目标；新会话创建失败时只保存摘要，旧会话保持原状态。
+Codex 的 `handoff` 在触发时从 transcript 固化当时仍为 `active` 的 `/goal` 目标；若 goal 是通过 API 后补且没有对应的 transcript 事件，则只读检查同一 `.codex` 目录中的 Codex goal 状态作为兜底。goal、上一份交接摘要和本次摘要会传给新聊天，并在 `create_thread` 返回可用的 `threadId` 后通过 App Server 的 `thread/goal/set` 恢复同一 goal。新聊天会先确认 goal 已激活，再开始业务工具。收到 `created` 或 `queued` 回执后旧会话立即停止继续原目标；新会话创建失败时只保存摘要，旧会话保持原状态。
 
 ## Codex 快速开始
 

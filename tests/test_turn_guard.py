@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -445,6 +446,43 @@ class TurnGuardTests(unittest.TestCase):
         with Path(self.transcript).open("a", encoding="utf-8") as stream:
             stream.write('{"type":"event_msg","payload":{"type":"thread_goal_')
         self.assertIsNone(guard.latest_active_goal(self.transcript, self.session_id))
+
+    def test_goal_fallback_reads_active_codex_state_without_transcript_event(self):
+        state_home = self.folder / "codex-home"
+        sessions = state_home / "sessions"
+        sessions.mkdir(parents=True)
+        transcript = sessions / "rollout.jsonl"
+        transcript.write_text("", encoding="utf-8")
+        db = sqlite3.connect(state_home / "goals_1.sqlite")
+        db.execute(
+            "CREATE TABLE thread_goals "
+            "(thread_id TEXT PRIMARY KEY, objective TEXT, status TEXT, "
+            "token_budget INTEGER, tokens_used INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO thread_goals VALUES (?, ?, ?, ?, ?)",
+            (self.session_id, "API 后补目标", "active", 1000, 400),
+        )
+        db.commit()
+        db.close()
+        context = guard.handoff_context(str(transcript), self.session_id)
+        self.assertEqual(context["goal"], {
+            "objective": "API 后补目标",
+            "remainingTokens": 600,
+        })
+        if os.name == "nt":
+            extended_transcript = "\\\\?\\" + str(transcript)
+            extended_context = guard.handoff_context(extended_transcript, self.session_id)
+            self.assertEqual(extended_context["goal"], context["goal"])
+
+        db = sqlite3.connect(state_home / "goals_1.sqlite")
+        db.execute(
+            "UPDATE thread_goals SET status='paused' WHERE thread_id=?",
+            (self.session_id,),
+        )
+        db.commit()
+        db.close()
+        self.assertNotIn("goal", guard.handoff_context(str(transcript), self.session_id))
 
     def test_prior_summary_reads_create_thread_delegation_input(self):
         self.write_goal_events({

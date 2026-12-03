@@ -375,6 +375,55 @@ def latest_active_goal(transcript, thread_id):
     return goal
 
 
+def active_goal_from_codex_state(transcript, thread_id):
+    """Read the current Codex goal when transcript events predate the goal.
+
+    Programmatic goal creation does not always emit ``thread_goal_updated``.
+    This read-only fallback is used only at the handoff boundary, while the
+    source goal is still active.
+    """
+    if not transcript or not thread_id:
+        return None
+    path = Path(transcript)
+    state_home = None
+    for parent in path.parents:
+        if parent.name.lower() == "sessions":
+            state_home = parent.parent
+            break
+    if state_home is None:
+        return None
+    databases = sorted(state_home.glob("goals_*.sqlite"))
+    if not databases:
+        return None
+    database = databases[-1]
+    database_text = str(database)
+    if database_text.startswith("\\\\?\\UNC\\"):
+        database_text = "\\\\" + database_text[8:]
+    elif database_text.startswith("\\\\?\\"):
+        database_text = database_text[4:]
+    database_uri = Path(database_text).resolve().as_uri() + "?mode=ro"
+    try:
+        db = sqlite3.connect(database_uri, uri=True, timeout=1)
+        try:
+            row = db.execute(
+                "SELECT objective, status, token_budget, tokens_used "
+                "FROM thread_goals WHERE thread_id=?",
+                (thread_id,),
+            ).fetchone()
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error):
+        return None
+    if not row or row[1] != "active" or not isinstance(row[0], str) or not row[0].strip():
+        return None
+    token_budget, tokens_used = row[2], row[3]
+    remaining = None
+    if (type(token_budget) is int and token_budget >= 0
+            and type(tokens_used) is int and tokens_used >= 0):
+        remaining = max(0, token_budget - tokens_used)
+    return {"objective": row[0], "remainingTokens": remaining}
+
+
 def latest_handoff_summary(transcript):
     """Return the latest summary carried by an actual handoff thread creation.
 
@@ -442,6 +491,8 @@ def latest_handoff_summary(transcript):
 def handoff_context(transcript, thread_id):
     result = {}
     goal = latest_active_goal(transcript, thread_id)
+    if not goal:
+        goal = active_goal_from_codex_state(transcript, thread_id)
     if goal:
         result["goal"] = goal
     prior_summary = latest_handoff_summary(transcript)
