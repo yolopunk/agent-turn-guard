@@ -488,8 +488,67 @@ def latest_handoff_summary(transcript):
     return latest_prompt or latest_message
 
 
+def transcript_settings(transcript, thread_id, *, first_turn=False):
+    """Read runtime metadata only; messages and tool output cannot supply settings."""
+    if not transcript:
+        return {}
+    settings = {}
+    provider = None
+    fields = {
+        "cwd": str, "model": str, "effort": str,
+        "approval_policy": (str, dict), "approvals_reviewer": str,
+        "sandbox_policy": dict, "permission_profile": dict,
+        "active_permission_profile": dict, "service_tier": str,
+    }
+    try:
+        with open(transcript, encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    if "turn_context" in line:
+                        settings = {}
+                        if first_turn:
+                            break
+                    continue
+                if not isinstance(record, dict):
+                    if "turn_context" in line:
+                        settings = {}
+                        if first_turn:
+                            break
+                    continue
+                payload = record.get("payload")
+                if not isinstance(payload, dict):
+                    if record.get("type") == "turn_context":
+                        settings = {}
+                        if first_turn:
+                            break
+                    continue
+                if record.get("type") == "session_meta":
+                    if payload.get("id") != thread_id:
+                        return {}
+                    value = payload.get("model_provider")
+                    provider = value if isinstance(value, str) and value.strip() else None
+                elif record.get("type") == "turn_context":
+                    settings = {
+                        name: payload[name] for name, expected_type in fields.items()
+                        if isinstance(payload.get(name), expected_type)
+                        and (not isinstance(payload[name], str) or payload[name].strip())
+                    }
+                    if first_turn:
+                        break
+    except OSError:
+        return {}
+    if settings and provider:
+        settings["model_provider"] = provider
+    return settings
+
+
 def handoff_context(transcript, thread_id):
     result = {}
+    settings = transcript_settings(transcript, thread_id)
+    if settings:
+        result["settings"] = settings
     goal = latest_active_goal(transcript, thread_id)
     if not goal:
         goal = active_goal_from_codex_state(transcript, thread_id)
@@ -501,6 +560,31 @@ def handoff_context(transcript, thread_id):
     return result
 
 
+def settings_continuation_instructions(job_id, context):
+    settings = (context or {}).get("settings", {})
+    if not settings.get("model") or not settings.get("effort"):
+        return (
+            "未读到来源会话完整的 model 和 effort，不能保证模型配置一致。"
+            "本次只保存摘要，不调用 create_thread，不猜测默认配置；回报 unavailable。"
+        )
+    creation = json.dumps({
+        "model": settings["model"], "thinking": settings["effort"],
+    }, ensure_ascii=False, separators=(",", ":"))
+    encoded = json.dumps(settings, ensure_ascii=False, separators=(",", ":"))
+    return (
+        f"调用 create_thread 时必须同时传入以下两个参数：{creation}。"
+        "不得省略、降级或改用全局默认模型/思考强度；组合不可用时只保存摘要并回报 unavailable。"
+        "审批权限由同主机的桌面宿主继承；优先保持原 cwd，不能用 prompt 文字代替真实权限设置。"
+        "工具没有 provider、服务档位或权限覆盖参数，不得声称这些字段已经强制复制。"
+        "新聊天 prompt 必须原样包含以下来源配置快照：\n"
+        f"<turn-guard-settings:{job_id}>\n{encoded}\n</turn-guard-settings:{job_id}>\n"
+        "要求新聊天先核对自身实际模型、思考强度和审批权限，"
+        "核对必须早于 get_goal/create_goal 及任何业务工具；"
+        "发现不一致或无法核实时先报告并停止业务工作，不自行放宽权限或覆盖用户新设置。"
+        "交接后的后台核查只读首轮元数据；它晚于首轮启动，不能保证首轮模型请求前已完成核查。"
+    )
+
+
 def goal_continuation_instructions(job_id, context):
     parts = []
     goal = (context or {}).get("goal")
@@ -510,7 +594,7 @@ def goal_continuation_instructions(job_id, context):
             "触发时存在 active goal。新聊天 prompt 必须保留以下原文标记和 JSON，"
             "不得只改写成普通背景说明：\n"
             f"<turn-guard-goal:{job_id}>\n{encoded}\n</turn-guard-goal:{job_id}>\n"
-            "新聊天在任何业务、仓库或文件工具之前，必须先调用 get_goal。"
+            "新聊天必须先通过上述实际配置核对，再在任何业务、仓库或文件工具之前调用 get_goal。"
             "若没有相同 objective 的 active goal，立即调用 create_goal，"
             "使用上面 JSON 的 objective；remainingTokens 不为 null 时作为 token_budget。"
             "确认 goal 已为 active 后再读取交接摘要并继续。"
@@ -547,14 +631,18 @@ def summary_prompt(job_id, count, rule=None, trigger_label="完成轮次",
     if rule["action"] == "checkpoint":
         return (summary_instructions + "\n只输出摘要，不调用工具、不新建聊天、不修改业务文件。\n"
                 f"<turn-guard-summary:{job_id}>\n摘要\n</turn-guard-summary:{job_id}>")
-    continuation = goal_continuation_instructions(job_id, handoff)
-    continuation = ("\n" + continuation + "\n") if continuation else ""
+    continuation = settings_continuation_instructions(job_id, handoff)
+    goal_instructions = goal_continuation_instructions(job_id, handoff)
+    if goal_instructions:
+        continuation += "\n" + goal_instructions
+    continuation = "\n" + continuation + "\n"
     return summary_instructions + (
         f"用户配置的会话维护已在第 {count} 个{trigger_label}触发。现在只生成交接摘要，"
         "随后按下述步骤新建聊天，不继续修改业务文件。摘要需包含：用户的原始目标和最新要求、已确认的约束、"
         "已完成及已验证的工作、当前仓库和分支及关键文件绝对路径、未完成任务的明确下一步、"
         "已知风险和阻塞。不要加入凭证。若工作已完成，明确写出，不要新增任务。"
-        "\n如果当前确有 Codex 桌面的 create_thread 工具，调用它创建一个全新的本地聊天，"
+        "\n仅在下述来源配置要求满足且当前确有 Codex 桌面的 create_thread 工具时，"
+        "调用它创建一个全新的本地聊天，"
         "把完整摘要作为新聊天的 prompt。先使用 list_projects 选择与当前工作目录相符的项目；"
         "没有匹配项目时使用 projectless，并在 prompt 中写明原工作目录的绝对路径，"
         "要求核实访问权限后仅在该目录继续原任务。不要选择其他项目或新建 worktree。"
@@ -943,6 +1031,42 @@ def wait_until_idle(rpc, thread_id, timeout=120):
     raise TimeoutError("Thread did not become idle within 120 seconds")
 
 
+def verify_handoff_settings(config, thread_id, settings, rpc_factory=CodexRpc,
+                            expected_marker=None, created_after=None):
+    """Audit the target's first turn without changing a running chat's settings."""
+    with rpc_factory(config["codexCommand"], socket_path=config.get("socketPath")) as rpc:
+        target = rpc.request(
+            "thread/read", {"threadId": thread_id, "includeTurns": False}
+        )["thread"]
+    if (target.get("id") != thread_id
+            or target.get("parentThreadId") is not None
+            or target.get("attachedToThreadId") is not None
+            or target.get("threadSource") != "agent_created_thread"
+            or (created_after is not None
+                and (type(target.get("createdAt")) is not int
+                     or target["createdAt"] < int(created_after) - 5))
+            or (expected_marker and expected_marker not in (target.get("preview") or ""))):
+        return {"status": "identity_mismatch", "reason": "Cannot identify the handoff target"}
+    actual = transcript_settings(target.get("path"), thread_id, first_turn=True)
+    expected = {name: value for name, value in settings.items() if name != "cwd"}
+    checked = sorted(expected.keys() & actual.keys())
+    mismatches = {
+        name: {"source": expected[name], "target": actual[name]}
+        for name in checked if expected[name] != actual[name]
+    }
+    required = {"model", "effort", "model_provider", "approval_policy", "approvals_reviewer",
+                "sandbox_policy", "service_tier"}
+    unverified = sorted((required | expected.keys()) - set(checked))
+    return {
+        "status": "mismatch" if mismatches else "partial" if unverified else "verified",
+        "checked": checked,
+        "mismatches": mismatches,
+        "unverified": unverified,
+        "firstTurnSettings": actual,
+        "cwdChanged": normalized_path(settings.get("cwd")) != normalized_path(target.get("cwd")),
+    }
+
+
 def sync_handoff_goal(config, thread_id, goal, rpc_factory=CodexRpc,
                       expected_marker=None, created_after=None):
     """Create or reactivate the inherited goal through the official RPC."""
@@ -1013,6 +1137,7 @@ def save_handoff(config, job, summary, session=None):
     source = session["session_id"] if session is not None else job["session_key"]
     receipt = job["receipt"] or "{}"
     context = json.loads(job["handoff_context"] or "{}")
+    settings = context.get("settings")
     goal = context.get("goal")
     prior_summary = context.get("priorSummary")
     goal_section = ""
@@ -1025,9 +1150,16 @@ def save_handoff(config, job, summary, session=None):
     prior_section = ""
     if prior_summary:
         prior_section = "\n## 上一次会话交接摘要\n\n" + prior_summary + "\n"
+    settings_section = ""
+    if settings:
+        settings_section = (
+            "\n## 来源会话配置\n\n```json\n"
+            + json.dumps(settings, ensure_ascii=False, indent=2)
+            + "\n```\n"
+        )
     path.write_text(f"# Agent 会话交接\n\n完成轮次：{job['threshold_turn']}\n"
                     f"\n来源会话：{source}\n"
-                    f"{goal_section}{prior_section}"
+                    f"{settings_section}{goal_section}{prior_section}"
                     f"\n## 本次会话交接摘要\n\n{summary}\n"
                     f"\n## 新聊天工具回执（模型报告）\n\n```json\n{receipt}\n```\n", encoding="utf-8")
     return path
@@ -1055,7 +1187,29 @@ def run_job(config, job_id, rpc_factory=CodexRpc):
                           or receipt.get("sessionId") or receipt.get("clientSessionId"))
                 context = json.loads(job["handoff_context"] or "{}")
                 goal = context.get("goal")
-                if receipt.get("threadId") and goal:
+                settings = context.get("settings")
+                if receipt.get("threadId") and settings:
+                    try:
+                        receipt["settingsCheck"] = verify_handoff_settings(
+                            config, receipt["threadId"], settings, rpc_factory=rpc_factory,
+                            expected_marker=handoff_marker(job_id), created_after=job["created"])
+                    except Exception as exc:
+                        receipt["settingsCheck"] = {"status": "failed", "reason": str(exc)}
+                elif settings:
+                    receipt["settingsCheck"] = {
+                        "status": "deferred",
+                        "reason": "create_thread did not return a ready threadId",
+                    }
+                check = receipt.get("settingsCheck", {})
+                settings_unverified = bool(settings) and (
+                    check.get("status") not in ("verified", "partial")
+                    or bool(set(check.get("unverified", [])) - {"service_tier"}))
+                if goal and settings_unverified:
+                    receipt["goalSync"] = {
+                        "status": "deferred",
+                        "reason": "Target model or permissions are different or unverified",
+                    }
+                elif receipt.get("threadId") and goal:
                     try:
                         receipt["goalSync"] = sync_handoff_goal(
                             config, receipt["threadId"], goal, rpc_factory=rpc_factory,

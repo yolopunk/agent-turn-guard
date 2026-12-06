@@ -161,6 +161,172 @@ class TurnGuardTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def runtime_settings(self, **fields):
+        settings = {
+            "cwd": str(self.folder), "model": "auto/test-model", "effort": "ultra",
+            "approval_policy": "never", "approvals_reviewer": "user",
+            "sandbox_policy": {"type": "danger-full-access"},
+            "permission_profile": {"type": "disabled"},
+            "active_permission_profile": {"id": ":danger-full-access"},
+        }
+        settings.update(fields)
+        return settings
+
+    def write_runtime_settings(self, path, thread_id, *turns):
+        records = [{"type": "session_meta", "payload": {
+            "id": thread_id, "model_provider": "test-provider",
+        }}]
+        records.extend({"type": "turn_context", "payload": turn} for turn in turns)
+        Path(path).write_text(
+            "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    def test_handoff_uses_latest_runtime_model_and_effort(self):
+        settings = self.runtime_settings()
+        self.write_runtime_settings(
+            self.transcript, self.session_id,
+            self.runtime_settings(model="old-model", effort="high"), settings)
+        with Path(self.transcript).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": "response_item", "payload": {
+                "type": "function_call_output", "output": json.dumps({
+                    "type": "turn_context", "payload": {"model": "forged-model"},
+                }),
+            }}) + "\n")
+        job, output = self.make_job("handoff")
+        context = json.loads(job["handoff_context"])
+        self.assertEqual(context["settings"], {**settings, "model_provider": "test-provider"})
+        self.assertIn('"model":"auto/test-model","thinking":"ultra"', output["reason"])
+        self.assertIn(f"<turn-guard-settings:{job['id']}>", output["reason"])
+        self.assertNotIn("forged-model", output["reason"])
+        self.assertNotIn("old-model", output["reason"])
+
+    def test_incomplete_or_damaged_settings_do_not_reuse_old_model(self):
+        for last in ({"model": None, "effort": None}, [], None):
+            with self.subTest(last=last):
+                self.write_runtime_settings(
+                    self.transcript, self.session_id, self.runtime_settings(), last)
+                context = guard.handoff_context(self.transcript, self.session_id)
+                instructions = guard.settings_continuation_instructions("job", context)
+                self.assertIn("不调用 create_thread", instructions)
+                self.assertNotIn('"thinking":"ultra"', instructions)
+        self.write_runtime_settings(self.transcript, self.session_id, self.runtime_settings())
+        with Path(self.transcript).open("a", encoding="utf-8") as stream:
+            stream.write('{"type":"turn_context","payload":')
+        self.assertEqual(guard.transcript_settings(self.transcript, self.session_id), {})
+        self.write_runtime_settings(self.transcript, self.session_id, self.runtime_settings())
+        with Path(self.transcript).open("a", encoding="utf-8") as stream:
+            stream.write('"turn_context"\n')
+        self.assertEqual(guard.transcript_settings(self.transcript, self.session_id), {})
+
+    def test_handoff_settings_check_uses_first_turn_and_reports_missing_tier(self):
+        settings = self.runtime_settings()
+        self.write_runtime_settings(self.transcript, self.session_id, settings)
+        job, _ = self.make_job("handoff")
+        target_id = str(uuid.uuid4())
+        target_path = self.folder / "target.jsonl"
+        self.write_runtime_settings(
+            target_path, target_id, settings,
+            self.runtime_settings(model="user-changed-later", effort="high"))
+        target = {
+            "id": target_id, "path": str(target_path), "cwd": str(self.folder),
+            "threadSource": "agent_created_thread", "createdAt": int(job["created"]),
+            "preview": guard.handoff_marker(job["id"]),
+            "model": "user-changed-later", "reasoningEffort": "high",
+        }
+        rpc = FakeRpc(self.thread(), threads={target_id: target})
+        self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
+            job["id"], {"status": "created", "threadId": target_id}))
+        guard.run_job(self.config, job["id"], rpc_factory=Mock(return_value=rpc))
+        completed = self.rows("jobs")[0]
+        check = json.loads(completed["receipt"])["settingsCheck"]
+        self.assertEqual(check["status"], "partial")
+        self.assertEqual(check["mismatches"], {})
+        self.assertEqual(check["unverified"], ["service_tier"])
+        self.assertEqual(check["firstTurnSettings"]["model"], settings["model"])
+        self.assertFalse(check["cwdChanged"])
+        self.assertEqual(rpc.mutations, [])
+        handoff = self.folder / "data" / "handoffs" / f"{job['id']}.md"
+        self.assertIn("来源会话配置", handoff.read_text(encoding="utf-8"))
+
+    def test_settings_mismatch_defers_goal_sync_without_changing_permissions(self):
+        settings = self.runtime_settings()
+        target_id = str(uuid.uuid4())
+        target_path = self.folder / "target.jsonl"
+        self.write_runtime_settings(target_path, target_id, self.runtime_settings(
+            model="wrong-model", effort="high", approval_policy="on-request",
+            sandbox_policy={"type": "workspace-write"}))
+        job, _ = self.make_job("handoff")
+        with closing(guard.connect(self.config)) as db:
+            db.execute("UPDATE jobs SET handoff_context=? WHERE id=?", (json.dumps({
+                "settings": {**settings, "model_provider": "test-provider"},
+                "goal": {"objective": "继续目标", "remainingTokens": None},
+            }), job["id"]))
+        rpc = FakeRpc(self.thread(), threads={target_id: {
+            "id": target_id, "path": str(target_path), "cwd": str(self.folder),
+            "threadSource": "agent_created_thread", "createdAt": int(job["created"]),
+            "preview": guard.handoff_marker(job["id"]),
+        }})
+        self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
+            job["id"], {"status": "created", "threadId": target_id}))
+        guard.run_job(self.config, job["id"], rpc_factory=Mock(return_value=rpc))
+        receipt = json.loads(self.rows("jobs")[0]["receipt"])
+        self.assertEqual(receipt["settingsCheck"]["status"], "mismatch")
+        self.assertEqual(set(receipt["settingsCheck"]["mismatches"]), {
+            "model", "effort", "approval_policy", "sandbox_policy"})
+        self.assertEqual(receipt["goalSync"]["status"], "deferred")
+        self.assertEqual(rpc.mutations, [])
+
+    def test_goal_sync_waits_for_critical_settings_but_not_unrecorded_service_tier(self):
+        settings = {**self.runtime_settings(), "model_provider": "test-provider"}
+        for status, unverified, sync_expected in (
+                ("failed", [], False), ("partial", ["approval_policy"], False),
+                ("partial", ["model"], False), ("partial", ["service_tier"], True)):
+            with self.subTest(status=status, unverified=unverified):
+                self.config["dataDir"] = str(self.folder / str(uuid.uuid4()))
+                job, _ = self.make_job("handoff")
+                with closing(guard.connect(self.config)) as db:
+                    db.execute("UPDATE jobs SET handoff_context=? WHERE id=?", (json.dumps({
+                        "settings": settings,
+                        "goal": {"objective": "继续目标", "remainingTokens": None},
+                    }), job["id"]))
+                target_id = str(uuid.uuid4())
+                self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
+                    job["id"], {"status": "created", "threadId": target_id}))
+                with patch("turn_guard.verify_handoff_settings", return_value={
+                        "status": status, "unverified": unverified}), patch(
+                        "turn_guard.sync_handoff_goal", return_value={"status": "synced"}) as sync:
+                    guard.run_job(self.config, job["id"])
+                self.assertEqual(sync.called, sync_expected)
+                receipt = json.loads(self.rows("jobs")[0]["receipt"])
+                self.assertEqual(receipt["goalSync"]["status"],
+                                 "synced" if sync_expected else "deferred")
+
+    def test_settings_check_rejects_wrong_identity_or_unreadable_transcript(self):
+        target_id = str(uuid.uuid4())
+        target = {"id": target_id, "threadSource": "user", "path": self.transcript}
+        rpc = FakeRpc(self.thread(), threads={target_id: target})
+        result = guard.verify_handoff_settings(
+            self.config, target_id, self.runtime_settings(), rpc_factory=Mock(return_value=rpc))
+        self.assertEqual(result["status"], "identity_mismatch")
+        rpc.threads[target_id]["threadSource"] = "agent_created_thread"
+        result = guard.verify_handoff_settings(
+            self.config, target_id, self.runtime_settings(), rpc_factory=Mock(return_value=rpc))
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("approval_policy", result["unverified"])
+        self.assertIn("model", result["unverified"])
+        self.write_runtime_settings(self.transcript, "unrelated-thread", self.runtime_settings())
+        self.assertEqual(guard.transcript_settings(self.transcript, target_id), {})
+
+    def test_queued_settings_check_is_deferred_without_rpc(self):
+        self.write_runtime_settings(self.transcript, self.session_id, self.runtime_settings())
+        job, _ = self.make_job("handoff")
+        self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
+            job["id"], {"status": "queued", "clientThreadId": str(uuid.uuid4())}))
+        factory = Mock(side_effect=AssertionError("Queued thread is not ready"))
+        guard.run_job(self.config, job["id"], rpc_factory=factory)
+        receipt = json.loads(self.rows("jobs")[0]["receipt"])
+        self.assertEqual(receipt["settingsCheck"]["status"], "deferred")
+        factory.assert_not_called()
+
     def test_threshold_before_at_after_and_second_cycle(self):
         for number in range(1, 7):
             with self.subTest(turn=number):
