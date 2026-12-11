@@ -217,20 +217,41 @@ class TurnGuardTests(unittest.TestCase):
             stream.write('"turn_context"\n')
         self.assertEqual(guard.transcript_settings(self.transcript, self.session_id), {})
 
+    def test_handoff_prompt_respects_manual_model_changes_over_prior_self_check(self):
+        settings = self.runtime_settings(model="auto/gpt-6.1-sol")
+        prior = "旧要求：发现不一致或无法核实时先报告并停止业务工作。"
+        context = {
+            "settings": settings,
+            "priorSummary": prior,
+            "goal": {"objective": "继续资产交付", "remainingTokens": None},
+        }
+        reason = guard.summary_prompt("handoff-job", 80, handoff=context)
+        self.assertIn('"model":"auto/gpt-6.1-sol","thinking":"ultra"', reason)
+        self.assertIn("只用于审计新聊天创建时的首轮配置", reason)
+        self.assertIn("以用户最新选择为准，继续原任务", reason)
+        self.assertIn("无需为不同于旧快照再次请求批准", reason)
+        self.assertIn("没有读取模型元数据的能力，不能作为停止业务工作的理由", reason)
+        self.assertIn("优先于上一份交接摘要中旧的配置自检和无法核实就停工要求", reason)
+        self.assertIn("始终遵循当前真实系统审批策略、沙箱和任务授权", reason)
+        self.assertIn(f"<turn-guard-prior-summary>\n{prior}", reason)
+        self.assertIn("不以反复核对当前模型是否等于历史快照作为前提", reason)
+        self.assertNotIn("核对必须早于 get_goal/create_goal", reason)
+        self.assertNotIn("必须先通过上述实际配置核对", reason)
+
     def test_handoff_settings_check_uses_first_turn_and_reports_missing_tier(self):
-        settings = self.runtime_settings()
+        settings = self.runtime_settings(model="auto/gpt-6.1-sol")
+        switched = self.runtime_settings(model="s2api/gpt-6.1-sol", effort="high")
         self.write_runtime_settings(self.transcript, self.session_id, settings)
         job, _ = self.make_job("handoff")
         target_id = str(uuid.uuid4())
         target_path = self.folder / "target.jsonl"
         self.write_runtime_settings(
-            target_path, target_id, settings,
-            self.runtime_settings(model="user-changed-later", effort="high"))
+            target_path, target_id, settings, switched)
         target = {
             "id": target_id, "path": str(target_path), "cwd": str(self.folder),
             "threadSource": "agent_created_thread", "createdAt": int(job["created"]),
             "preview": guard.handoff_marker(job["id"]),
-            "model": "user-changed-later", "reasoningEffort": "high",
+            "model": switched["model"], "reasoningEffort": switched["effort"],
         }
         rpc = FakeRpc(self.thread(), threads={target_id: target})
         self.emit(stop_hook_active=True, last_assistant_message=self.summary_message(
@@ -242,10 +263,34 @@ class TurnGuardTests(unittest.TestCase):
         self.assertEqual(check["mismatches"], {})
         self.assertEqual(check["unverified"], ["service_tier"])
         self.assertEqual(check["firstTurnSettings"]["model"], settings["model"])
+        self.assertEqual(check["firstTurnSettings"]["effort"], settings["effort"])
         self.assertFalse(check["cwdChanged"])
         self.assertEqual(rpc.mutations, [])
+        # A later handoff must carry the user's new choice, not the original snapshot.
+        next_context = guard.handoff_context(str(target_path), target_id)
+        self.assertEqual(next_context["settings"]["model"], switched["model"])
+        self.assertEqual(next_context["settings"]["effort"], switched["effort"])
+        instructions = guard.settings_continuation_instructions("next-job", next_context)
+        self.assertIn('"model":"s2api/gpt-6.1-sol","thinking":"high"', instructions)
         handoff = self.folder / "data" / "handoffs" / f"{job['id']}.md"
         self.assertIn("来源会话配置", handoff.read_text(encoding="utf-8"))
+
+    def test_first_turn_model_route_mismatch_is_still_reported(self):
+        settings = self.runtime_settings(model="auto/gpt-6.1-sol")
+        target_id = str(uuid.uuid4())
+        target_path = self.folder / "target.jsonl"
+        self.write_runtime_settings(target_path, target_id, self.runtime_settings(
+            model="s2api/gpt-6.1-sol"))
+        rpc = FakeRpc(self.thread(), threads={target_id: {
+            "id": target_id, "path": str(target_path), "cwd": str(self.folder),
+            "threadSource": "agent_created_thread",
+        }})
+        check = guard.verify_handoff_settings(
+            self.config, target_id, settings, rpc_factory=Mock(return_value=rpc))
+        self.assertEqual(check["status"], "mismatch")
+        self.assertEqual(check["mismatches"], {"model": {
+            "source": "auto/gpt-6.1-sol", "target": "s2api/gpt-6.1-sol"}})
+        self.assertEqual(rpc.mutations, [])
 
     def test_settings_mismatch_defers_goal_sync_without_changing_permissions(self):
         settings = self.runtime_settings()
